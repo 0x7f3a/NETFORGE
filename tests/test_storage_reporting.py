@@ -179,6 +179,25 @@ class ReportingTests(unittest.TestCase):
         self.assertNotIn("<script>alert(1)</script>", html2)
         self.assertIn("&lt;script&gt;", html2)
 
+    def test_preview_html_is_qt_friendly_and_safe(self):
+        from netforge.core.reporting import report_to_preview_html
+
+        r = self.reports["combined"]
+        preview = report_to_preview_html(r)
+        self.assertIn(self.project.name, preview)
+        self.assertIn(r["findings"][0]["title"], preview)
+        self.assertIn(r["remediation_plan"][0]["title"], preview)
+        self.assertIn("Limitations", preview)
+        self.assertNotIn("<script", preview.lower())
+        self.assertNotIn("display:flex", preview)
+        self.assertNotIn("display:grid", preview)
+        probe = get_sample("enterprise-dmz")
+        probe.name = "R&D <script>x</script>"
+        bundle = analyze_project(probe)
+        preview2 = report_to_preview_html(build_report(probe, bundle, "combined"))
+        self.assertNotIn("<script>x</script>", preview2)
+        self.assertIn("&lt;script&gt;", preview2)
+
     def test_write_report_creates_html_and_json_files(self):
         r = self.reports["combined"]
         html_path = write_report(r, self.tmp / "out" / "report.html")

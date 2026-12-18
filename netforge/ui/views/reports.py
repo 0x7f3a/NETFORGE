@@ -8,7 +8,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QComboBox, QFileDialog, QFrame, QMessageBox, QTextBrowser, QVBoxLayout, QWidget
 
-from ...core.reporting import build_report, report_to_html, write_report
+from ...core.reporting import report_to_preview_html, write_report
 from .. import theme
 from ..widgets import PageHeader, button, hbox, make_label, section_label, vbox
 
@@ -141,7 +141,7 @@ class ReportsView(QWidget):
     # -- state ---------------------------------------------------------------
 
     def show_report(self, report: dict) -> None:
-        self.preview.setHtml(report_to_html(report))
+        self.preview.setHtml(report_to_preview_html(report))
         self.preview.verticalScrollBar().setValue(0)
         meta = report["report"]
         self.preview_title.setText(

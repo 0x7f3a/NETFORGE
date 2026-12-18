@@ -609,6 +609,229 @@ def report_to_html(report: dict[str, Any]) -> str:
 """
 
 
+def _preview_when(value: Any) -> str:
+    text = str(value or "").strip()
+    if text.endswith("+00:00"):
+        text = text[:-6] + " UTC"
+    return text.replace("T", " ")
+
+
+def _preview_chip(severity: str) -> str:
+    color = SEVERITY_COLORS.get(severity, "#8A8A8F")
+    return f'<span style="background-color:{color}; color:#FFFFFF; font-size:9px; font-weight:bold;">&nbsp;{_esc(severity.upper())}&nbsp;</span>'
+
+
+def report_to_preview_html(report: dict[str, Any]) -> str:
+    """Render a compact preview of a report for Qt rich-text widgets.
+
+    The exported report (``report_to_html``) uses modern CSS for web browsers.  This
+    variant sticks to the HTML subset understood by ``QTextDocument`` (tables with
+    ``cellpadding``/``bgcolor`` and inline span styles), so the in-app preview stays
+    readable without changing the exported document.
+    """
+    proj = report["project"]
+    rmeta = report["report"]
+    s = report["summary"]
+    counts = s["severity_counts"]
+    posture = s["posture"]
+    metrics = s.get("metrics", {})
+    red_m = metrics.get("red", {})
+    blue_m = metrics.get("blue", {})
+    ink, soft, grey, gold = "#1B1B1D", "#55524C", "#77746D", "#8F7534"
+    paper, panel = "#F4F1E9", "#FBFAF6"
+    total = int(s["findings_total"])
+
+    out: list[str] = []
+    add = out.append
+    add(f'<table width="100%" cellspacing="0" cellpadding="24" bgcolor="{paper}" border="0"><tr><td>')
+
+    def label(text: str) -> str:
+        return f'<span style="color:{gold}; font-size:9px; font-weight:bold;">{_esc(text.upper())}</span>'
+
+    def section(title: str) -> None:
+        add(f'<p><span style="color:{ink}; font-size:15px; font-weight:bold;">{_esc(title)}</span></p>')
+
+    def small(text_html: str) -> None:
+        add(f'<p><span style="color:{grey}; font-size:11px;">{text_html}</span></p>')
+
+    def body(text_html: str) -> None:
+        add(f'<p><span style="color:{soft}; font-size:12px;">{text_html}</span></p>')
+
+    def table(headers: list[str], rows: list[list[str]], right: tuple[int, ...] = ()) -> None:
+        add('<table width="100%" cellspacing="0" cellpadding="5" border="0">')
+        cells = "".join(
+            f'<td align="{"right" if i in right else "left"}">{label(h)}</td>' for i, h in enumerate(headers)
+        )
+        add(f'<tr bgcolor="#E9E4D8">{cells}</tr>')
+        for row in rows:
+            cells = "".join(
+                f'<td align="{"right" if i in right else "left"}"><span style="color:{ink}; font-size:11px;">{cell}</span></td>'
+                for i, cell in enumerate(row)
+            )
+            add(f'<tr>{cells}</tr>')
+        add("</table>")
+
+    # -- title block -------------------------------------------------------
+    add(f'<p>{label(APP_NAME + " · Network Security Assessment")}<br>'
+        f'{label("Security posture report · " + str(rmeta.get("scope_label", "")))}</p>')
+    add(f'<p><span style="color:{ink}; font-size:23px; font-weight:bold;">{_esc(proj["name"])}</span></p>')
+    if proj.get("description"):
+        body(_esc(proj["description"]))
+    small(f'Generated {_esc(_preview_when(rmeta.get("generated_at", "")))} · {_esc(APP_NAME)} {_esc(str(rmeta.get("version", "")))}')
+
+    # -- executive summary ---------------------------------------------------
+    section("Executive Summary")
+    if total:
+        dist = ", ".join(f"{counts.get(sev, 0)} {sev}" for sev in SEVERITY_ORDER if counts.get(sev, 0))
+        text = (
+            f"The analysis identified <b>{total}</b> finding(s): {_esc(dist)}. "
+            f"Red Team posture is <b>{posture['red']['score']}/100</b> (grade {posture['red']['grade']}); "
+            f"Blue Team posture is <b>{posture['blue']['score']}/100</b> (grade {posture['blue']['grade']})."
+        )
+    else:
+        text = (
+            f"No findings were generated for this topology. Posture scores: Red {posture['red']['score']}/100, "
+            f"Blue {posture['blue']['score']}/100."
+        )
+    text += (
+        f" The model contains {s['devices']} device(s), {s['links']} link(s), {s['zones']} zone(s) and {s['services']} "
+        f"enabled service(s). The analysis checked {red_m.get('flows_checked', 0)} simulated flow(s): "
+        f"{red_m.get('total_attack_paths', 0)} succeeded and {blue_m.get('flows_blocked', 0)} were blocked."
+    )
+    body(text)
+
+    def card(title: str, value_html: str, sub: str) -> str:
+        return (
+            f'<td width="32%" bgcolor="{panel}"><span style="color:{grey}; font-size:9px; font-weight:bold;">{_esc(title.upper())}</span><br>'
+            f'{value_html}<br><span style="color:{grey}; font-size:11px;">{_esc(sub)}</span></td>'
+        )
+
+    def big(value: Any) -> str:
+        return f'<span style="color:{ink}; font-size:22px; font-weight:bold;">{value}</span><span style="color:{grey}; font-size:12px;"> / 100</span>'
+
+    add('<table width="100%" cellspacing="0" cellpadding="9" border="0"><tr>')
+    add(card("Red Team posture", big(posture["red"]["score"]), f"Grade {posture['red']['grade']} · exposure and reachability"))
+    add('<td width="2%"></td>')
+    add(card("Blue Team posture", big(posture["blue"]["score"]), f"Grade {posture['blue']['grade']} · controls and monitoring"))
+    add('<td width="2%"></td>')
+    sev_summary = ", ".join(f"{counts.get(sev, 0)} {sev}" for sev in SEVERITY_ORDER if counts.get(sev, 0)) or "none"
+    add(card("Findings in this report", f'<span style="color:{ink}; font-size:22px; font-weight:bold;">{total}</span>', sev_summary))
+    add('</tr></table>')
+
+    # -- severity distribution -----------------------------------------------
+    section("Severity Distribution")
+    if total:
+        rows = []
+        for sev in SEVERITY_ORDER:
+            n = counts.get(sev, 0)
+            rows.append([_preview_chip(sev), str(n), f"{int(round(100 * n / total))}%"])
+        table(["Severity", "Findings", "Share"], rows, right=(1, 2))
+    else:
+        small("No findings to distribute.")
+
+    # -- findings -------------------------------------------------------------
+    section(f"Findings ({total})")
+    if not report["findings"]:
+        small(f"No findings were generated in the {str(rmeta.get('scope_label', 'selected')).lower()} scope.")
+    for f in report["findings"]:
+        chip = _preview_chip(f["severity"])
+        add('<table width="100%" cellspacing="0" cellpadding="3" border="0"><tr>'
+            f'<td>{chip} &nbsp;<span style="color:{ink}; font-size:11px; font-weight:bold;">RISK {int(f["risk_score"])}/100</span>'
+            f' &nbsp;<span style="color:{grey}; font-size:11px;">{_esc(f["category"])} · {_esc(f["perspective"])}</span></td>'
+            f'<td align="right"><span style="color:{grey}; font-size:10px; font-family:monospace;">{_esc(f["id"])}</span></td>'
+            '</tr></table>')
+        add(f'<p><span style="color:{ink}; font-size:14px; font-weight:bold;">{_esc(f["title"])}</span></p>')
+        body(_esc(f["description"]))
+        add(f'<p>{label("Why it matters")}<br><span style="color:{soft}; font-size:11px;">{_esc(f["why_it_matters"])}</span></p>')
+        affected = f.get("affected_device_names") or f.get("metrics", {}).get("_device_names") or f.get("affected_devices", [])
+        segments = ", ".join(str(a) for a in f.get("affected_segments", []))
+        affected_text = ", ".join(str(a) for a in affected) + (f" · {segments}" if segments else "")
+        if affected_text:
+            add(f'<p>{label("Affected")}<br><span style="color:{soft}; font-size:11px;">{_esc(affected_text)}</span></p>')
+        if f.get("evidence"):
+            items = "".join(f'<li><span style="color:{soft}; font-size:11px;">{_esc(e)}</span></li>' for e in f["evidence"])
+            add(f'<p>{label("Evidence from the model and simulation")}</p><ul>{items}</ul>')
+        if f.get("score_breakdown"):
+            items = "".join(f'<li><span style="color:{grey}; font-size:11px;">{_esc(b)}</span></li>' for b in f["score_breakdown"])
+            add(f'<p>{label("Risk scoring")}</p><ul>{items}</ul>')
+        add(f'<table width="100%" cellspacing="0" cellpadding="9" bgcolor="#EFEADF" border="0"><tr><td>'
+            f'{label("Recommended remediation")}<br><span style="color:{ink}; font-size:11px;">{_esc(f["remediation"])}</span>'
+            '</td></tr></table><p></p>')
+
+    # -- remediation plan -----------------------------------------------------
+    section("Remediation Plan")
+    small("Ordered by severity and risk score. Each item references a finding in this report.")
+    if report["remediation_plan"]:
+        for item in report["remediation_plan"]:
+            add(f'<p><span style="color:{ink}; font-size:11px; font-weight:bold;">{int(item["priority"])}. {_esc(item["title"])}</span><br>'
+                f'<span style="color:{grey}; font-size:10px;">{_esc(item["severity"].upper())} · risk {int(item["risk_score"])} · {_esc(item["category"])}</span><br>'
+                f'<span style="color:{soft}; font-size:11px;">{_esc(item["remediation"])}</span></p>')
+    else:
+        small("No remediation is required for the current findings.")
+
+    # -- simulations -----------------------------------------------------------
+    section("Simulation Results")
+    small("All scenarios are non-destructive and run against the abstract network model. Events are synthetic; no traffic is sent.")
+    if report["simulations"]:
+        rows = [
+            [_esc(sim["name"]), str(sim["attempts"]), str(sim["reachable"]), str(sim["blocked"]), str(sim["alerts"])]
+            for sim in report["simulations"]
+        ]
+        table(["Scenario", "Attempts", "Reached", "Blocked", "Alerts"], rows, right=(1, 2, 3, 4))
+    else:
+        small("No simulation scenarios were run.")
+
+    # -- control validation ------------------------------------------------------
+    section("Control Validation")
+    small("How each firewall or router ACL treated the simulated flows (allowed, blocked, logged).")
+    if report["control_validation"]:
+        rows = [
+            [
+                _esc(c["device_name"]),
+                _esc(c["control"]),
+                _esc(c["kind"]),
+                str(c["allowed"]),
+                str(c["blocked"]),
+                "on" if c["logging"] else "off",
+            ]
+            for c in report["control_validation"]
+        ]
+        table(["Device", "Control", "Kind", "Allowed", "Blocked", "Logging"], rows, right=(3, 4))
+    else:
+        small("No firewall or router control handled a simulated flow.")
+
+    # -- requirements ---------------------------------------------------------------
+    section("Legitimate Connectivity Requirements")
+    small("Intended business flows and whether the modelled configuration still permits them.")
+    if report["requirements"]:
+        ok_color, bad_color = "#4F7A48", "#A33B31"
+        rows = []
+        for r in report["requirements"]:
+            status = (
+                f'<span style="color:{ok_color}; font-size:9px; font-weight:bold;">SATISFIED</span>'
+                if r["satisfied"]
+                else f'<span style="color:{bad_color}; font-size:9px; font-weight:bold;">NOT SATISFIED</span>'
+            )
+            rows.append([
+                _esc(r["name"]),
+                _esc(f"{r['source_name']} → {r['destination_name']}"),
+                _esc(str(r["service_label"])),
+                status,
+            ])
+        table(["Requirement", "Path", "Service", "Status"], rows)
+    else:
+        small("No connectivity requirements are defined.")
+
+    # -- limitations -------------------------------------------------------------------
+    section("Limitations")
+    limits = "".join(f'<li><span style="color:{soft}; font-size:11px;">{_esc(line)}</span></li>' for line in report["limitations"])
+    add(f"<ul>{limits}</ul>")
+    small(f"{_esc(APP_NAME)} {_esc(str(rmeta.get('version', '')))} evaluates an abstract model and never sends traffic to real networks. "
+          "Findings and scores are derived only from the modelled topology, policies and simulation output.")
+    add("</td></tr></table>")
+    return "\n".join(out)
+
+
 def write_report(report: dict[str, Any], path: str | Path) -> Path:
     """Write a report to ``path``; the format follows the file extension."""
     target = Path(path).expanduser()

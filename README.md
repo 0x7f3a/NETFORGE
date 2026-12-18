@@ -19,6 +19,49 @@ states and highlights.
 
 ---
 
+## Screenshots
+
+Real captures of NETFORGE 0.1.0 running on Linux with the bundled sample projects
+(1500 × 950, rendered by the offscreen Qt platform with DejaVu fonts).
+
+### Overview
+
+![NETFORGE Overview view showing posture gauges, severity distribution and top findings](docs/screenshots/overview.png)
+
+*Overview of the “Branch Office - Flat Network” sample: inventory counts, Red/Blue posture gauges, findings by severity and quick actions.*
+
+### Network Designer
+
+![NETFORGE Network Designer with the Edge-FW firewall selected in the context inspector](docs/screenshots/designer.png)
+
+*Network Designer: topology canvas, device palette and context inspector. The selected edge firewall is deliberately weak (default allow, no logging, no inspection) — the kind of misconfiguration the analysis engine looks for.*
+
+### Security Analysis (what-if comparison)
+
+![NETFORGE Security Analysis showing a Blue Team what-if comparison after a rule change](docs/screenshots/analysis-whatif.png)
+
+*Security Analysis, Blue Team what-if on the “Enterprise DMZ - Segmented Edge” sample: after disabling the broad `ALLOW-INTERNAL-EGRESS` rule on `Edge-FW`, posture rises from 89 to 91, one finding is resolved and eight exfiltration paths are no longer available.*
+
+### Security Simulation
+
+![NETFORGE Security Simulation showing a ransomware propagation scenario with attack paths and synthetic events](docs/screenshots/simulation.png)
+
+*Security Simulation: the “Ransomware Propagation” scenario on the Branch Office sample. Selecting an attack path highlights its route on the canvas and filters the synthetic events table.*
+
+### Findings
+
+![NETFORGE Findings view showing a finding with evidence, risk scoring and remediation](docs/screenshots/findings.png)
+
+*Findings: evidence from the model and simulation, risk score breakdown, affected devices and recommended remediation for an over-permissive firewall rule.*
+
+### Reports
+
+![NETFORGE Reports view showing the in-app preview of a combined report](docs/screenshots/reports.png)
+
+*Reports: in-app preview of a combined Red + Blue report after running a scenario; the same report exports to self-contained HTML or JSON.*
+
+---
+
 ## Features
 
 | Area | What it does |
@@ -271,7 +314,7 @@ python3 -m unittest discover -s tests -v     # core only, no Qt needed
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-48 tests cover:
+49 tests cover:
 
 * `test_models.py` — zones/trusts, device defaults, IP/VLAN helpers, sample validity,
   serialisation round-trip, validation of broken configurations.
@@ -283,7 +326,8 @@ python3 -m unittest discover -s tests -v     # core only, no Qt needed
   red/blue perspective overlap, metrics, control validation, what-if diffs (resolved,
   introduced, closed paths, broken requirements, no-change diff).
 * `test_storage_reporting.py` — SQLite CRUD, JSON export/import, typed settings, report
-  scopes, JSON validity, self-contained HTML escaping, file writing.
+  scopes, JSON validity, self-contained HTML escaping, Qt-friendly preview rendering,
+  file writing.
 
 The GUI was exercised in an offscreen Qt session (all views rendered, simulation run, trace
 playback, report generation, baseline/what-if flow, save) during development; it is not part
