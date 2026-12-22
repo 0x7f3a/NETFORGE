@@ -100,6 +100,8 @@ class StorageTests(unittest.TestCase):
             self.store.save_baseline(p.id, "   ", snapshot)
         with self.assertRaises(StorageError):
             self.store.save_baseline("", "No project", snapshot)
+        with self.assertRaises(StorageError):
+            self.store.save_baseline(p.id, "Bad data", ["not", "an", "object"])  # type: ignore[arg-type]
         # Baselines belong to their project.
         other = get_sample("branch-flat")
         self.store.save_project(other)
@@ -236,6 +238,21 @@ class ReportingTests(unittest.TestCase):
         for d in self.project.devices:
             self.assertIn(d.name, preview)
         self.assertIn(r["topology"]["links"][0]["a"], preview)
+        # Volatile formatting details: UTC must stay intact and empty VLAN cells stay empty.
+        self.assertIn(" UTC", preview)
+        self.assertNotIn("U C", preview)
+        self.assertNotIn(">None<", preview)
+        # Findings carry resolved device names and the preview shows names, not raw ids.
+        first = r["findings"][0]
+        self.assertEqual(
+            first["affected_device_names"],
+            [self.project.device(did).name for did in first["affected_devices"]],
+        )
+        for did, name in zip(first["affected_devices"], first["affected_device_names"]):
+            self.assertNotEqual(did, name)
+            self.assertIn(name, preview)
+        if first["affected_device_names"]:
+            self.assertNotIn(first["affected_device_names"][0], first["affected_devices"])
 
     def test_report_lists_nat_rules_and_firewall_state(self):
         from netforge.core.models import NatRule

@@ -107,9 +107,11 @@ class MainWindow(QMainWindow):
         self.baseline_snapshot: dict | None = None
         self.baseline_name: str = ""
         self.baseline_id: str = ""
+        self.baseline_created_at: str = ""
         self._undo_stack: list[tuple[str, dict]] = []
         self._redo_stack: list[tuple[str, dict]] = []
         self._undo_state: str = ""
+        self._saved_state: str = ""
         self._undo_last_desc: str = ""
         self._undo_last_time: float = 0.0
 
@@ -438,11 +440,13 @@ class MainWindow(QMainWindow):
         self.baseline_snapshot = None
         self.baseline_name = ""
         self.baseline_id = ""
+        self.baseline_created_at = ""
         self._undo_stack.clear()
         self._redo_stack.clear()
         self._undo_last_desc = ""
         self._undo_last_time = 0.0
         self._undo_state = self._project_state()
+        self._saved_state = self._undo_state
         self.simulations = {}
         self.sim_revision = {}
         self.sim_params = {}
@@ -513,11 +517,14 @@ class MainWindow(QMainWindow):
             log.error("Save failed: %s", exc)
             return
         self.project_id = self.project.id
+        self._saved_state = self._project_state()
         self.dirty = False
         self._update_project_button()
         log.info("Saved project '%s' (%s)", self.project.name, "new record" if was_new else "updated")
         if self.current_view == "settings":
             self.views["settings"].refresh()
+        elif self.current_view == "analysis":
+            self.views["analysis"].refresh()  # saved baseline controls depend on project_id
 
     def open_project(self, project_id: str) -> None:
         if self.store is None:
@@ -579,6 +586,7 @@ class MainWindow(QMainWindow):
             log.info("Deleted saved project '%s'", name)
             if project_id == self.project_id:
                 self.project_id = ""
+                self.baseline_id = ""  # saved baselines were deleted with the project
                 log.info("The open project '%s' is no longer saved; use Save to store it again", self.project.name)
         else:
             log.warning("Saved project '%s' was not found", name)
@@ -644,7 +652,9 @@ class MainWindow(QMainWindow):
     def _project_state(self) -> str:
         if self.project is None:
             return ""
-        return json.dumps(self.project.to_dict(), sort_keys=True, ensure_ascii=False)
+        data = self.project.to_dict()
+        data.pop("updated_at", None)  # volatile: changes on save, not on edits
+        return json.dumps(data, sort_keys=True, ensure_ascii=False)
 
     def _record_undo(self, desc: str) -> None:
         """Push the previous project state before a model change is committed."""
@@ -654,9 +664,7 @@ class MainWindow(QMainWindow):
         if not state or state == self._undo_state:
             return
         now = time.monotonic()
-        coalesce = desc == self._undo_last_desc and (
-            desc.startswith("Moved ") or now - self._undo_last_time < 0.8
-        )
+        coalesce = desc == self._undo_last_desc and now - self._undo_last_time < 0.8
         if self._undo_state and not coalesce:
             self._undo_stack.append((desc, json.loads(self._undo_state)))
             if len(self._undo_stack) > 80:
@@ -701,11 +709,14 @@ class MainWindow(QMainWindow):
         self.sim_revision = {}
         self.report = None
         self.project = project
+        for sid, entry in list(self.sim_params.items()):
+            if entry and project.device(entry) is None:
+                self.sim_params[sid] = ""
         self._undo_state = self._project_state()
         self._undo_last_desc = ""
         self._undo_last_time = 0.0
         self.revision += 1
-        self.dirty = True
+        self.dirty = self._undo_state != self._saved_state
         self.views["designer"].inspector.set_project(project)
         self.views["designer"].clear_highlight()
         self._refresh_all(refit=False)
@@ -721,7 +732,7 @@ class MainWindow(QMainWindow):
             return
         self._record_undo(desc)
         self.revision += 1
-        self.dirty = True
+        self.dirty = self._undo_state != self._saved_state
         self._update_project_button()
         log.debug("Model changed: %s (revision %d)", desc, self.revision)
         self._refresh_after_change()
@@ -871,10 +882,18 @@ class MainWindow(QMainWindow):
         if self.analysis is None or self.project is None:
             log.warning("No analysis available to use as a baseline")
             return
+        if self.analysis_stale or self.analysis_revision != self.revision:
+            log.warning("The analysis is out of date; run the analysis before capturing a baseline")
+            QMessageBox.information(
+                self, "Set baseline",
+                "The analysis is out of date. Run the analysis (F5), then set the baseline.",
+            )
+            return
         self.baseline = self.analysis
         self.baseline_snapshot = json.loads(self._project_state())
         self.baseline_name = "Captured baseline"
         self.baseline_id = ""
+        self.baseline_created_at = self.analysis.generated_at
         log.info("Baseline captured at revision %d (posture red %d, blue %d)",
                  self.baseline.revision, *[self.baseline.posture_for(m)[0] for m in ("red", "blue")])
         if self.current_view == "analysis":
@@ -887,6 +906,7 @@ class MainWindow(QMainWindow):
         self.baseline_snapshot = None
         self.baseline_name = ""
         self.baseline_id = ""
+        self.baseline_created_at = ""
         self.sim_params.pop("__report__", None)
         log.info("Baseline cleared")
         if self.current_view == "analysis":
@@ -948,6 +968,7 @@ class MainWindow(QMainWindow):
         self.baseline_snapshot = data
         self.baseline_name = summary.name
         self.baseline_id = summary.id
+        self.baseline_created_at = summary.created_at
         log.info("Loaded baseline '%s' (posture red %d, blue %d)",
                  summary.name, *[bundle.posture_for(m)[0] for m in ("red", "blue")])
         if self.current_view == "analysis":

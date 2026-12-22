@@ -544,7 +544,7 @@ class NatRule:
     id: str = field(default_factory=lambda: new_id("nat"))
     name: str = "New NAT rule"
     kind: str = "dnat"  # dnat | snat
-    match: str = ""  # dnat: published address/CIDR; snat: inside source CIDR ("" = any)
+    match: str = ""  # dnat: one published IPv4 address; snat: inside source CIDR ("" = any)
     translate_to: str = ""  # dnat: internal destination IP; snat: translated source IP ("" = egress IP)
     interface: str = ""  # dnat: ingress interface; snat: egress interface ("" = any)
     enabled: bool = True
@@ -658,8 +658,8 @@ class Device:
             "name": self.name,
             "kind": self.kind,
             "zone": self.zone,
-            "x": self.x,
-            "y": self.y,
+            "x": float(self.x),  # always float so snapshots round-trip to the same JSON
+            "y": float(self.y),
             "interfaces": _d(self.interfaces),
             "services": _d(self.services),
             "rules": _d(self.rules),
@@ -1096,6 +1096,36 @@ class Project:
                     problems.append(f"Device '{label}': static route uses unknown interface '{route.interface}'.")
                 if not route.interface and not route.destination:
                     problems.append(f"Device '{label}' has an empty static route.")
+
+            seen_nats: set[str] = set()
+            for nr in dev.nat_rules:
+                nlabel = f"{label} / {nr.name}"
+                if nr.id in seen_nats:
+                    problems.append(f"NAT rule '{nlabel}' has a duplicate id.")
+                seen_nats.add(nr.id)
+                if not nr.name.strip():
+                    problems.append(f"Device '{label}' has an unnamed NAT rule.")
+                if nr.kind not in ("dnat", "snat"):
+                    problems.append(f"NAT rule '{nlabel}': kind must be dnat or snat.")
+                if nr.interface and dev.iface(nr.interface) is None:
+                    problems.append(f"NAT rule '{nlabel}' uses unknown interface '{nr.interface}'.")
+                if nr.kind == "dnat":
+                    net = parse_network(nr.match) if nr.match else None
+                    if net is None or net.prefixlen != 32:
+                        problems.append(
+                            f"NAT rule '{nlabel}': DNAT match '{nr.match}' must be a single IPv4 address."
+                        )
+                    if not valid_ipv4(nr.translate_to):
+                        problems.append(
+                            f"NAT rule '{nlabel}': DNAT target '{nr.translate_to}' must be a valid IPv4 address."
+                        )
+                elif nr.kind == "snat":
+                    if nr.match and parse_network(nr.match) is None:
+                        problems.append(f"NAT rule '{nlabel}': SNAT match '{nr.match}' is not a valid IPv4 network.")
+                    if nr.translate_to and not valid_ipv4(nr.translate_to):
+                        problems.append(
+                            f"NAT rule '{nlabel}': SNAT target '{nr.translate_to}' is not a valid IPv4 address."
+                        )
 
         # Links
         used_ifaces: dict[tuple[str, str], str] = {}

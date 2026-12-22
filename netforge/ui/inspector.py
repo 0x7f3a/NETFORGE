@@ -743,7 +743,7 @@ class InspectorPanel(QWidget):
         nl.addWidget(self._divider())
         nl.addWidget(section_label("NAT rules"))
         nl.addWidget(make_label(
-            "DNAT rewrites the destination address (a published address to an internal host) before the policy lookup. "
+            "DNAT rewrites the destination address (one published public IP to an internal host) before the policy lookup. "
             "SNAT rewrites the source address on egress; leave Translate to empty to use the egress interface address. "
             "The first matching rule wins.",
             faint=True, wrap=True, font=theme.ui_font(11),
@@ -782,7 +782,7 @@ class InspectorPanel(QWidget):
         ng.addWidget(_grid_label("Name"), 1, 0)
         ng.addWidget(self.nat_name, 1, 1)
         self.nat_match = QLineEdit()
-        self.nat_match.setPlaceholderText("DNAT: public IP/CIDR · SNAT: source CIDR (empty = any)")
+        self.nat_match.setPlaceholderText("DNAT: public IP · SNAT: source CIDR (empty = any)")
         self.nat_match.editingFinished.connect(self._apply_nat_fields)
         ng.addWidget(_grid_label("Match"), 2, 0)
         ng.addWidget(self.nat_match, 2, 1)
@@ -939,7 +939,7 @@ class InspectorPanel(QWidget):
         zone_id = self.dev_zone.currentData()
         if zone_id and zone_id != dev.zone:
             dev.zone = str(zone_id)
-            self._emit(f"Moved {dev.name} to zone {self.project.zone_name(dev.zone)}")
+            self._emit(f"Changed zone of {dev.name} to {self.project.zone_name(dev.zone)}")
 
     def _apply_device_crit(self, *_args) -> None:
         dev = self._device()
@@ -1254,6 +1254,10 @@ class InspectorPanel(QWidget):
         bound = [s.label for s in dev.services if s.bound_to == iface.name]
         if bound:
             _set_error(self.if_error, f"Service(s) {', '.join(bound)} are bound to this interface. Rebind them first.")
+            return
+        used_by_nat = [r.name for r in dev.nat_rules if r.interface == iface.name]
+        if used_by_nat:
+            _set_error(self.if_error, f"NAT rule(s) {', '.join(used_by_nat)} use this interface. Change them first.")
             return
         dev.interfaces = [i for i in dev.interfaces if i is not iface]
         self._iface_name = dev.interfaces[0].name if dev.interfaces else None
@@ -1832,7 +1836,13 @@ class InspectorPanel(QWidget):
             if net is None:
                 _set_error(self.nat_error, f"Invalid match '{match_text}'. Example: 198.51.100.2 or 10.10.0.0/16")
                 return
-            match = str(net)
+            if kind == "dnat":
+                if net.prefixlen != 32:
+                    _set_error(self.nat_error, "DNAT Match must be one published IPv4 address, for example 198.51.100.2")
+                    return
+                match = str(net.network_address)
+            else:
+                match = str(net)
         elif kind == "dnat":
             _set_error(self.nat_error, "DNAT needs a published address in Match.")
             return
@@ -1851,6 +1861,10 @@ class InspectorPanel(QWidget):
         rule.interface = str(self.nat_iface.currentData() or "")
         rule.enabled = self.nat_enabled.isChecked()
         rule.description = self.nat_desc.text().strip()
+        if self.nat_match.text().strip() != match:
+            self._loading = True
+            self.nat_match.setText(match)
+            self._loading = False
         self._update_nat_items()
         self._emit(f"Updated NAT rule '{rule.name}' on {dev.name}")
 

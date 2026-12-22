@@ -177,6 +177,27 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(legacy.device_by_name("Edge-FW").nat_rules, [])
         self.assertTrue(legacy.device_by_name("Edge-FW").stateful)
 
+    def test_invalid_nat_rules_are_reported_by_validation(self):
+        p = get_sample("enterprise-dmz")
+        fw = p.device_by_name("Edge-FW")
+        fw.nat_rules = [
+            NatRule(name="Bad subnet", kind="dnat", match="198.51.100.0/24", translate_to="10.10.10.10"),
+            NatRule(name="Bad target", kind="dnat", match="198.51.100.2", translate_to="not-an-ip"),
+            NatRule(name="Bad iface", kind="snat", match="10.10.0.0/16", translate_to="", interface="eth99"),
+            NatRule(name="Bad match", kind="snat", match="nonsense", translate_to="198.51.100.2"),
+        ]
+        issues = p.validate()
+        self.assertTrue(any("Bad subnet" in m and "single IPv4 address" in m for m in issues))
+        self.assertTrue(any("Bad target" in m and "valid IPv4 address" in m for m in issues))
+        self.assertTrue(any("Bad iface" in m and "unknown interface" in m for m in issues))
+        self.assertTrue(any("Bad match" in m and "not a valid IPv4 network" in m for m in issues))
+        # A valid DNAT /32 and an interface-less SNAT validate cleanly.
+        fw.nat_rules = [
+            NatRule(name="Publish web", kind="dnat", match="198.51.100.2", translate_to="10.10.10.10", interface="eth0"),
+            NatRule(name="Hide internal", kind="snat", match="10.10.0.0/16", translate_to=""),
+        ]
+        self.assertEqual(p.validate(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

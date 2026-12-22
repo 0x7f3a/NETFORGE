@@ -262,8 +262,8 @@ abstract *packet states* `(device, ingress interface, VLAN)`:
   action applies (firewalls default to deny unless configured otherwise; routers without
   rules pass traffic).
 * **NAT** rules on routers and firewalls are evaluated first-match. DNAT rewrites the
-  destination address (a published public address or port forward to an internal host)
-  before the policy lookup, so rules see the translated destination. SNAT rewrites the
+  destination address (one published public IPv4 address to an internal host) before the
+  policy lookup, so rules see the translated destination. SNAT rewrites the
   source address when a flow leaves the egress interface; an empty translate target uses
   the egress interface address. Path traces show `DNAT a→b` and `SNAT a→b`.
 * **Stateful return traffic.** After a forward flow is allowed, the engine checks that the
@@ -333,7 +333,7 @@ python3 -m unittest discover -s tests -v     # core only, no Qt needed
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-55 tests cover:
+56 tests cover:
 
 * `test_models.py` — zones/trusts, device defaults, IP/VLAN helpers, sample validity,
   serialisation round-trip (including NAT rules and stateful options), validation of broken
@@ -368,9 +368,9 @@ These are also listed in the application (Settings → About) and in every gener
 * Routers and firewalls use connected subnets and static routes. Dynamic routing protocols
   are not modelled. Reachability is evaluated one flow at a time on a static snapshot.
 * NAT is modelled as first-match address translation on routers and firewalls: DNAT
-  rewrites the destination before the policy lookup, SNAT rewrites the source on egress.
-  Port translation, NAT pools, VPN tunnels and inspection of encrypted payloads are not
-  modelled. VLAN enforcement is evaluated only on links and switch ports that exist in the
+  matches one published IPv4 address per rule and rewrites the destination before the
+  policy lookup; SNAT rewrites the source on egress. Port translation, NAT pools, VPN
+  tunnels and inspection of encrypted payloads are not modelled. VLAN enforcement is evaluated only on links and switch ports that exist in the
   model; misconfiguration that is not represented in the model cannot be assessed.
 * A stateful firewall permits reply traffic for an established flow; a stateless firewall or
   router ACL must allow the reply direction with an explicit rule. Return routing is

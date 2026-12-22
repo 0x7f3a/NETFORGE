@@ -345,7 +345,8 @@ class AnalysisView(QWidget):
                 muted=True, wrap=True, font=theme.ui_font(12)))
             return
         base_name = c.baseline_name or "captured"
-        self.whatif_meta.setText(f'baseline "{base_name}" · {baseline.generated_at.replace("T", " ")}')
+        when = c.baseline_created_at or baseline.generated_at
+        self.whatif_meta.setText(f'baseline "{base_name}" · {when.replace("T", " ")}')
         if bundle is None:
             self.whatif_box.addWidget(make_label("Run the analysis to compare the current topology with the baseline.",
                                                  muted=True, wrap=True, font=theme.ui_font(12)))

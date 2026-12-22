@@ -45,6 +45,14 @@ def _iface_summary(iface) -> str:
     return f"{iface.name}: trunk VLANs {vlans}"
 
 
+def _device_names(project: Project, device_ids: Iterable[str]) -> list[str]:
+    out: list[str] = []
+    for did in device_ids:
+        dev = project.device(did)
+        out.append(dev.name if dev is not None else str(did))
+    return out
+
+
 def _nat_summary(rule) -> str:
     state = "" if rule.enabled else " (disabled)"
     match = rule.match or "any"
@@ -238,7 +246,10 @@ def build_report(project: Project, bundle: AnalysisBundle, scope: str = "combine
             "vlans": [v.to_dict() for v in project.vlans],
             "subnets": project.derived_subnets(),
         },
-        "findings": [f.to_dict() for f in findings],
+        "findings": [
+            {**f.to_dict(), "affected_device_names": _device_names(project, f.affected_devices)}
+            for f in findings
+        ],
         "simulations": simulations,
         "control_validation": bundle.control_validation,
         "requirements": bundle.requirements,
@@ -637,7 +648,8 @@ def _preview_when(value: Any) -> str:
     text = str(value or "").strip()
     if text.endswith("+00:00"):
         text = text[:-6] + " UTC"
-    return text.replace("T", " ")
+    # Replace only the ISO date/time separator, not the T in "UTC".
+    return text.replace("T", " ", 1)
 
 
 def _preview_chip(severity: str) -> str:
@@ -807,7 +819,7 @@ def report_to_preview_html(report: dict[str, Any]) -> str:
         table(
             ["Subnet", "VLAN", "Name", "Zone"],
             [
-                [_esc(str(sn.get("cidr", ""))), str(sn.get("vlan", "")), _esc(str(sn.get("name", ""))),
+                [_esc(str(sn.get("cidr", ""))), "" if sn.get("vlan") is None else str(sn.get("vlan")), _esc(str(sn.get("name", ""))),
                  _esc(str(sn.get("zone", "")))]
                 for sn in topo["subnets"]
             ],

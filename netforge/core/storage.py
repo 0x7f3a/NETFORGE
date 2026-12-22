@@ -202,6 +202,8 @@ class ProjectStore:
             raise StorageError("Save the project before storing a baseline.")
         if not clean:
             raise StorageError("Baseline name must not be empty.")
+        if not isinstance(project_data, dict):
+            raise StorageError("Baseline data must be a project snapshot.")
         try:
             data = json.dumps(project_data, ensure_ascii=False)
         except (TypeError, ValueError) as exc:

@@ -31,4 +31,7 @@ def write_pdf_report(report: dict[str, Any], path: str | Path) -> Path:
     doc.setHtml(report_to_preview_html(report))
     doc.setPageSize(QSizeF(writer.width(), writer.height()))
     doc.print_(writer)
+    del writer  # finalise and close the PDF before checking the output
+    if not target.is_file() or target.stat().st_size == 0:
+        raise OSError(f"Could not write the PDF file to {target}")
     return target
