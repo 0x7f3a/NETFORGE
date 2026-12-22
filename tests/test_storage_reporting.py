@@ -81,6 +81,38 @@ class StorageTests(unittest.TestCase):
         with self.assertRaises(StorageError):
             self.store.import_json(wrong)
 
+    def test_saved_baselines_crud_and_cascade(self):
+        p = get_sample("enterprise-dmz")
+        self.store.save_project(p)
+        snapshot = p.to_dict()
+        first = self.store.save_baseline(p.id, "Before hardening", snapshot)
+        second = self.store.save_baseline(p.id, "Current DMZ", snapshot)
+        self.assertEqual([b.name for b in self.store.list_baselines(p.id)].__len__(), 2)
+        self.assertEqual({b.name for b in self.store.list_baselines(p.id)}, {"Before hardening", "Current DMZ"})
+        loaded = self.store.load_baseline(first.id)
+        self.assertIsNotNone(loaded)
+        summary, data = loaded
+        self.assertEqual((summary.id, summary.project_id, summary.name), (first.id, p.id, "Before hardening"))
+        self.assertEqual(data["name"], p.name)
+        self.assertEqual(len(data["devices"]), len(p.devices))
+        self.assertIsNone(self.store.load_baseline("base-missing"))
+        with self.assertRaises(StorageError):
+            self.store.save_baseline(p.id, "   ", snapshot)
+        with self.assertRaises(StorageError):
+            self.store.save_baseline("", "No project", snapshot)
+        # Baselines belong to their project.
+        other = get_sample("branch-flat")
+        self.store.save_project(other)
+        self.assertEqual(self.store.list_baselines(other.id), [])
+        self.store.save_baseline(other.id, "Branch", other.to_dict())
+        self.assertTrue(self.store.delete_baseline(second.id))
+        self.assertFalse(self.store.delete_baseline(second.id))
+        self.assertEqual([b.name for b in self.store.list_baselines(p.id)], ["Before hardening"])
+        # Deleting the project removes its remaining baselines.
+        self.assertTrue(self.store.delete_project(p.id))
+        self.assertEqual(self.store.list_baselines(p.id), [])
+        self.assertEqual(len(self.store.list_baselines(other.id)), 1)
+
     def test_typed_settings(self):
         self.assertTrue(self.store.get_bool("confirm_delete", True))
         self.assertEqual(self.store.get_int("event_step_ms", 900), 900)
@@ -197,6 +229,35 @@ class ReportingTests(unittest.TestCase):
         preview2 = report_to_preview_html(build_report(probe, bundle, "combined"))
         self.assertNotIn("<script>x</script>", preview2)
         self.assertIn("&lt;script&gt;", preview2)
+        # The Qt preview (also used for PDF export) carries the topology inventory.
+        self.assertIn("Topology Inventory", preview)
+        self.assertIn("LINKS", preview)
+        self.assertIn("DEVICES", preview)
+        for d in self.project.devices:
+            self.assertIn(d.name, preview)
+        self.assertIn(r["topology"]["links"][0]["a"], preview)
+
+    def test_report_lists_nat_rules_and_firewall_state(self):
+        from netforge.core.models import NatRule
+
+        probe = get_sample("enterprise-dmz")
+        fw = probe.device_by_name("Edge-FW")
+        fw.nat_rules.append(NatRule(name="Publish web", kind="dnat", match="198.51.100.2", translate_to="10.10.10.10", interface="eth0"))
+        fw.stateful = False
+        bundle = analyze_project(probe)
+        report = build_report(probe, bundle, "combined")
+        dev = next(d for d in report["topology"]["devices"] if d["name"] == "Edge-FW")
+        self.assertFalse(dev["stateful"])
+        self.assertTrue(any("DNAT Publish web" in n for n in dev["nat_rules"]))
+        html = report_to_html(report)
+        self.assertIn("DNAT Publish web", html)
+        self.assertIn("stateless", html)
+        self.assertIn("NAT / state", html)
+        from netforge.core.reporting import report_to_preview_html
+
+        preview = report_to_preview_html(report)
+        self.assertIn("DNAT Publish web", preview)
+        self.assertIn("stateless", preview)
 
     def test_write_report_creates_html_and_json_files(self):
         r = self.reports["combined"]

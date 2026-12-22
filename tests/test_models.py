@@ -6,6 +6,7 @@ import unittest
 from netforge.core.models import (
     DEVICE_KINDS,
     Link,
+    NatRule,
     Project,
     Requirement,
     format_vlan_list,
@@ -153,6 +154,28 @@ class ModelTests(unittest.TestCase):
         subnets = p.derived_subnets()
         self.assertIsInstance(subnets, list)
         self.assertGreater(len(subnets), 0)
+
+    def test_nat_rules_and_stateful_round_trip(self):
+        p = get_sample("enterprise-dmz")
+        fw = p.device_by_name("Edge-FW")
+        fw.nat_rules.append(NatRule(name="Publish web", kind="dnat", match="198.51.100.2", translate_to="10.10.10.10", interface="eth0"))
+        fw.nat_rules.append(NatRule(name="Hide internal", kind="snat", match="10.10.0.0/16", translate_to="", interface="eth0"))
+        fw.stateful = False
+        clone = Project.from_dict(p.to_dict())
+        cfw = clone.device_by_name("Edge-FW")
+        self.assertFalse(cfw.stateful)
+        self.assertEqual([r.kind for r in cfw.nat_rules], ["dnat", "snat"])
+        self.assertEqual(cfw.nat_rules[0].translate_to, "10.10.10.10")
+        self.assertEqual(cfw.nat_rules[1].match, "10.10.0.0/16")
+        self.assertEqual(clone.validate(), [])
+        # Older project files without the new fields load with defaults.
+        data = p.to_dict()
+        for d in data["devices"]:
+            d.pop("nat_rules", None)
+            d.pop("stateful", None)
+        legacy = Project.from_dict(data)
+        self.assertEqual(legacy.device_by_name("Edge-FW").nat_rules, [])
+        self.assertTrue(legacy.device_by_name("Edge-FW").stateful)
 
 
 if __name__ == "__main__":

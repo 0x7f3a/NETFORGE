@@ -1,8 +1,10 @@
 """Main window: application shell and controller for NETFORGE."""
 from __future__ import annotations
 
+import json
 import logging
 import re
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -102,6 +104,14 @@ class MainWindow(QMainWindow):
         self.analysis_revision = -1
         self.analysis_stale = True
         self.baseline: AnalysisBundle | None = None
+        self.baseline_snapshot: dict | None = None
+        self.baseline_name: str = ""
+        self.baseline_id: str = ""
+        self._undo_stack: list[tuple[str, dict]] = []
+        self._redo_stack: list[tuple[str, dict]] = []
+        self._undo_state: str = ""
+        self._undo_last_desc: str = ""
+        self._undo_last_time: float = 0.0
 
         self.simulations: dict[str, SimulationResult] = {}
         self.sim_revision: dict[str, int] = {}
@@ -276,6 +286,9 @@ class MainWindow(QMainWindow):
 
         add("Ctrl+S", self.save_project)
         add("Ctrl+N", self.new_project)
+        add("Ctrl+Z", self.undo)
+        add("Ctrl+Shift+Z", self.redo)
+        add("Ctrl+Y", self.redo)
         add("F5", lambda: self.run_analysis(manual=True))
         add("F6", self.run_current_scenario)
         for i in range(len(VIEW_KEYS)):
@@ -422,6 +435,14 @@ class MainWindow(QMainWindow):
         self.analysis_revision = -1
         self.analysis_stale = True
         self.baseline = None
+        self.baseline_snapshot = None
+        self.baseline_name = ""
+        self.baseline_id = ""
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._undo_last_desc = ""
+        self._undo_last_time = 0.0
+        self._undo_state = self._project_state()
         self.simulations = {}
         self.sim_revision = {}
         self.sim_params = {}
@@ -434,6 +455,7 @@ class MainWindow(QMainWindow):
         self._refresh_all(refit=True)
         self._update_project_button()
         self._update_status()
+        self._update_undo_ui()
         self.tabs.setCurrentIndex(0)
         self.set_view("overview")
         self.run_analysis()
@@ -617,11 +639,87 @@ class MainWindow(QMainWindow):
         log.info("Imported project '%s' from %s", project.name, path)
         return True
 
+    # ----------------------------------------------------------- undo / redo
+
+    def _project_state(self) -> str:
+        if self.project is None:
+            return ""
+        return json.dumps(self.project.to_dict(), sort_keys=True, ensure_ascii=False)
+
+    def _record_undo(self, desc: str) -> None:
+        """Push the previous project state before a model change is committed."""
+        if self.project is None:
+            return
+        state = self._project_state()
+        if not state or state == self._undo_state:
+            return
+        now = time.monotonic()
+        coalesce = desc == self._undo_last_desc and (
+            desc.startswith("Moved ") or now - self._undo_last_time < 0.8
+        )
+        if self._undo_state and not coalesce:
+            self._undo_stack.append((desc, json.loads(self._undo_state)))
+            if len(self._undo_stack) > 80:
+                self._undo_stack.pop(0)
+            self._redo_stack.clear()
+        self._undo_state = state
+        self._undo_last_desc = desc
+        self._undo_last_time = now
+        self._update_undo_ui()
+
+    def _update_undo_ui(self) -> None:
+        views = getattr(self, "views", None)
+        if not views or "designer" not in views:
+            return
+        undo_desc = self._undo_stack[-1][0] if self._undo_stack else ""
+        redo_desc = self._redo_stack[-1][0] if self._redo_stack else ""
+        views["designer"].update_history(undo_desc, redo_desc)
+
+    def undo(self) -> None:
+        if self.project is None or not self._undo_stack:
+            return
+        desc, prev_state = self._undo_stack.pop()
+        self._redo_stack.append((desc, json.loads(self._project_state())))
+        self._restore_undo_state(prev_state)
+        log.info("Undid: %s", desc)
+
+    def redo(self) -> None:
+        if self.project is None or not self._redo_stack:
+            return
+        desc, next_state = self._redo_stack.pop()
+        self._undo_stack.append((desc, json.loads(self._project_state())))
+        self._restore_undo_state(next_state)
+        log.info("Redid: %s", desc)
+
+    def _restore_undo_state(self, state: dict) -> None:
+        project = Project.from_dict(json.loads(json.dumps(state)))
+        project.id = self.project.id  # keep the open project identity
+        self._analysis_timer.stop()
+        self._analysis_pending = False
+        self._sim_pending = None
+        self.simulations = {}
+        self.sim_revision = {}
+        self.report = None
+        self.project = project
+        self._undo_state = self._project_state()
+        self._undo_last_desc = ""
+        self._undo_last_time = 0.0
+        self.revision += 1
+        self.dirty = True
+        self.views["designer"].inspector.set_project(project)
+        self.views["designer"].clear_highlight()
+        self._refresh_all(refit=False)
+        self._update_project_button()
+        self._refresh_events_tab()
+        self._schedule_analysis()
+        self._update_undo_ui()
+
     # -------------------------------------------------------------- model edits
 
     def on_model_changed(self, desc: str) -> None:
         if self.project is None:
             return
+        self._record_undo(desc)
         self.revision += 1
         self.dirty = True
         self._update_project_button()
@@ -770,10 +868,13 @@ class MainWindow(QMainWindow):
         self.views["findings"].select_finding(finding_id)
 
     def set_baseline(self) -> None:
-        if self.analysis is None:
+        if self.analysis is None or self.project is None:
             log.warning("No analysis available to use as a baseline")
             return
         self.baseline = self.analysis
+        self.baseline_snapshot = json.loads(self._project_state())
+        self.baseline_name = "Captured baseline"
+        self.baseline_id = ""
         log.info("Baseline captured at revision %d (posture red %d, blue %d)",
                  self.baseline.revision, *[self.baseline.posture_for(m)[0] for m in ("red", "blue")])
         if self.current_view == "analysis":
@@ -783,10 +884,91 @@ class MainWindow(QMainWindow):
         if self.baseline is None:
             return
         self.baseline = None
+        self.baseline_snapshot = None
+        self.baseline_name = ""
+        self.baseline_id = ""
         self.sim_params.pop("__report__", None)
         log.info("Baseline cleared")
         if self.current_view == "analysis":
             self.views["analysis"].refresh()
+
+    def save_baseline(self, name: str) -> bool:
+        """Store the captured baseline under a name in the local database."""
+        clean = name.strip()
+        if self.baseline is None or self.baseline_snapshot is None:
+            log.warning("Capture a baseline before saving it under a name")
+            return False
+        if not clean:
+            return False
+        if self.store is None:
+            QMessageBox.warning(self, "Storage unavailable", "The local project database could not be opened.")
+            return False
+        if not self.project_id:
+            QMessageBox.information(
+                self, "Save baseline",
+                "Save the project first. Named baselines are stored with the saved project.",
+            )
+            return False
+        try:
+            summary = self.store.save_baseline(self.project_id, clean, self.baseline_snapshot)
+        except StorageError as exc:
+            QMessageBox.warning(self, "Could not save baseline", str(exc))
+            log.error("Could not save baseline: %s", exc)
+            return False
+        self.baseline_name = summary.name
+        self.baseline_id = summary.id
+        log.info("Saved baseline '%s' (%s)", summary.name, summary.id)
+        if self.current_view == "analysis":
+            self.views["analysis"].refresh()
+        return True
+
+    def load_saved_baseline(self, baseline_id: str) -> bool:
+        """Load a stored baseline and use it for what-if comparisons."""
+        if self.store is None or not baseline_id:
+            return False
+        try:
+            loaded = self.store.load_baseline(baseline_id)
+        except StorageError as exc:
+            QMessageBox.warning(self, "Could not load baseline", str(exc))
+            log.error("Could not load baseline: %s", exc)
+            return False
+        if loaded is None:
+            log.warning("Saved baseline %s no longer exists", baseline_id)
+            if self.current_view == "analysis":
+                self.views["analysis"].refresh()
+            return False
+        summary, data = loaded
+        try:
+            bundle = analyze_project(Project.from_dict(data), revision=0)
+        except Exception as exc:  # noqa: BLE001 - keep the UI alive
+            QMessageBox.warning(self, "Could not load baseline", f"The stored baseline is damaged: {exc}")
+            log.error("Could not analyse baseline %s: %s", baseline_id, exc)
+            return False
+        self.baseline = bundle
+        self.baseline_snapshot = data
+        self.baseline_name = summary.name
+        self.baseline_id = summary.id
+        log.info("Loaded baseline '%s' (posture red %d, blue %d)",
+                 summary.name, *[bundle.posture_for(m)[0] for m in ("red", "blue")])
+        if self.current_view == "analysis":
+            self.views["analysis"].refresh()
+        return True
+
+    def delete_saved_baseline(self, baseline_id: str) -> bool:
+        if self.store is None or not baseline_id:
+            return False
+        try:
+            deleted = self.store.delete_baseline(baseline_id)
+        except StorageError as exc:
+            QMessageBox.warning(self, "Delete failed", str(exc))
+            return False
+        if self.baseline_id == baseline_id:
+            self.baseline_id = ""
+            self.baseline_name = "Captured baseline" if self.baseline is not None else ""
+        log.info("Deleted saved baseline" if deleted else "Saved baseline was not found")
+        if self.current_view == "analysis":
+            self.views["analysis"].refresh()
+        return deleted
 
     def update_setting(self, key: str, value) -> None:
         self.settings[key] = value

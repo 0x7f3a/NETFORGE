@@ -531,6 +531,55 @@ class FirewallRule:
 
 
 @dataclass
+class NatRule:
+    """Address translation rule on a firewall or router.
+
+    ``dnat`` rewrites the destination address (a published public address to an
+    internal host) on ingress, before the policy lookup.  ``snat`` rewrites the
+    source address on egress; an empty ``translate_to`` uses the egress
+    interface address.  An empty ``match`` on ``snat`` matches any source, and an
+    empty ``interface`` matches any interface of the device.
+    """
+
+    id: str = field(default_factory=lambda: new_id("nat"))
+    name: str = "New NAT rule"
+    kind: str = "dnat"  # dnat | snat
+    match: str = ""  # dnat: published address/CIDR; snat: inside source CIDR ("" = any)
+    translate_to: str = ""  # dnat: internal destination IP; snat: translated source IP ("" = egress IP)
+    interface: str = ""  # dnat: ingress interface; snat: egress interface ("" = any)
+    enabled: bool = True
+    description: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "kind": self.kind,
+            "match": self.match,
+            "translate_to": self.translate_to,
+            "interface": self.interface,
+            "enabled": self.enabled,
+            "description": self.description,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "NatRule":
+        kind = str(data.get("kind") or "dnat").lower()
+        if kind not in ("dnat", "snat"):
+            kind = "dnat"
+        return cls(
+            id=str(data.get("id") or new_id("nat")),
+            name=str(data.get("name") or "NAT rule"),
+            kind=kind,
+            match=str(data.get("match") or ""),
+            translate_to=str(data.get("translate_to") or ""),
+            interface=str(data.get("interface") or ""),
+            enabled=bool(data.get("enabled", True)),
+            description=str(data.get("description") or ""),
+        )
+
+
+@dataclass
 class StaticRoute:
     destination: str = ""
     interface: str = ""
@@ -564,9 +613,11 @@ class Device:
     services: list[Service] = field(default_factory=list)
     rules: list[FirewallRule] = field(default_factory=list)
     routes: list[StaticRoute] = field(default_factory=list)
+    nat_rules: list[NatRule] = field(default_factory=list)
     default_action: str = "deny"  # firewall / router ACL default
     logging: bool = True
     inspection: bool = False
+    stateful: bool = True  # firewall: allow return traffic for established flows
     criticality: str = "normal"  # low | normal | high | critical
     notes: str = ""
     props: dict[str, Any] = field(default_factory=dict)
@@ -613,9 +664,11 @@ class Device:
             "services": _d(self.services),
             "rules": _d(self.rules),
             "routes": _d(self.routes),
+            "nat_rules": _d(self.nat_rules),
             "default_action": self.default_action,
             "logging": self.logging,
             "inspection": self.inspection,
+            "stateful": self.stateful,
             "criticality": self.criticality,
             "notes": self.notes,
             "props": dict(self.props),
@@ -637,9 +690,11 @@ class Device:
             services=[Service.from_dict(s) for s in _list_of(data, "services") if isinstance(s, dict)],
             rules=[FirewallRule.from_dict(r) for r in _list_of(data, "rules") if isinstance(r, dict)],
             routes=[StaticRoute.from_dict(r) for r in _list_of(data, "routes") if isinstance(r, dict)],
+            nat_rules=[NatRule.from_dict(r) for r in _list_of(data, "nat_rules") if isinstance(r, dict)],
             default_action=str(data.get("default_action") or "deny"),
             logging=bool(data.get("logging", True)),
             inspection=bool(data.get("inspection", False)),
+            stateful=bool(data.get("stateful", True)),
             criticality=str(data.get("criticality") or "normal"),
             notes=str(data.get("notes") or ""),
             props=dict(data.get("props") or {}),

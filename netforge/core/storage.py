@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
-from .models import Project, now_iso
+from .models import Project, new_id, now_iso
 
 log = logging.getLogger("netforge.storage")
 
@@ -31,6 +31,13 @@ CREATE TABLE IF NOT EXISTS projects (
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS baselines (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL
 );
 """
 
@@ -57,6 +64,14 @@ class ProjectSummary:
     updated_at: str
     devices: int
     links: int
+
+
+@dataclass
+class BaselineSummary:
+    id: str
+    project_id: str
+    name: str
+    created_at: str
 
 
 class ProjectStore:
@@ -173,8 +188,71 @@ class ProjectStore:
         with self._db() as conn:
             cur = conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
             deleted = cur.rowcount > 0
+            conn.execute("DELETE FROM baselines WHERE project_id = ?", (project_id,))
         if deleted:
             log.info("Deleted project %s", project_id)
+        return deleted
+
+    # -- saved baselines (named snapshots for what-if comparison) -----------
+
+    def save_baseline(self, project_id: str, name: str, project_data: dict) -> BaselineSummary:
+        """Store a named snapshot of a project as a what-if baseline."""
+        clean = name.strip()
+        if not project_id:
+            raise StorageError("Save the project before storing a baseline.")
+        if not clean:
+            raise StorageError("Baseline name must not be empty.")
+        try:
+            data = json.dumps(project_data, ensure_ascii=False)
+        except (TypeError, ValueError) as exc:
+            raise StorageError(f"Baseline cannot be serialised: {exc}") from exc
+        summary = BaselineSummary(id=new_id("base"), project_id=project_id, name=clean, created_at=now_iso())
+        with self._db() as conn:
+            conn.execute(
+                "INSERT INTO baselines (id, project_id, name, data, created_at) VALUES (?, ?, ?, ?, ?)",
+                (summary.id, project_id, clean, data, summary.created_at),
+            )
+        log.info("Saved baseline '%s' for project %s", clean, project_id)
+        return summary
+
+    def list_baselines(self, project_id: str) -> list[BaselineSummary]:
+        with self._db() as conn:
+            rows = conn.execute(
+                "SELECT id, project_id, name, created_at FROM baselines WHERE project_id = ? "
+                "ORDER BY created_at DESC, name COLLATE NOCASE",
+                (project_id,),
+            ).fetchall()
+        return [
+            BaselineSummary(
+                id=str(r["id"]), project_id=str(r["project_id"]), name=str(r["name"]), created_at=str(r["created_at"])
+            )
+            for r in rows
+        ]
+
+    def load_baseline(self, baseline_id: str) -> tuple[BaselineSummary, dict] | None:
+        with self._db() as conn:
+            row = conn.execute(
+                "SELECT id, project_id, name, created_at, data FROM baselines WHERE id = ?", (baseline_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            data = json.loads(row["data"])
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            raise StorageError(f"Stored baseline '{baseline_id}' is damaged: {exc}") from exc
+        if not isinstance(data, dict):
+            raise StorageError(f"Stored baseline '{baseline_id}' is damaged: not an object")
+        summary = BaselineSummary(
+            id=str(row["id"]), project_id=str(row["project_id"]), name=str(row["name"]), created_at=str(row["created_at"])
+        )
+        return summary, data
+
+    def delete_baseline(self, baseline_id: str) -> bool:
+        with self._db() as conn:
+            cur = conn.execute("DELETE FROM baselines WHERE id = ?", (baseline_id,))
+            deleted = cur.rowcount > 0
+        if deleted:
+            log.info("Deleted baseline %s", baseline_id)
         return deleted
 
     def latest_project_id(self) -> str | None:

@@ -36,6 +36,7 @@ from .models import (
     Project,
     Service,
     parse_network,
+    valid_ipv4,
 )
 
 MAX_HOPS = 48
@@ -61,6 +62,10 @@ class PathStep:
     logged: bool = False
     monitored: bool = False
     note: str = ""
+    dnat_from: str = ""  # destination address before DNAT
+    dnat_to: str = ""  # destination address after DNAT
+    snat_from: str = ""  # source address before SNAT
+    snat_to: str = ""  # source address after SNAT
 
     def to_dict(self) -> dict:
         return {
@@ -77,6 +82,10 @@ class PathStep:
             "logged": self.logged,
             "monitored": self.monitored,
             "note": self.note,
+            "dnat_from": self.dnat_from,
+            "dnat_to": self.dnat_to,
+            "snat_from": self.snat_from,
+            "snat_to": self.snat_to,
         }
 
     @classmethod
@@ -90,6 +99,8 @@ class PathResult:
     src_device: str
     dst_device: str
     dst_ip: str = ""
+    src_ip: str = ""
+    return_blocked: bool = False
     service_name: str = "any"
     service_port: int = 0
     service_protocol: str = "any"
@@ -118,6 +129,8 @@ class PathResult:
             "src_device": self.src_device,
             "dst_device": self.dst_device,
             "dst_ip": self.dst_ip,
+            "src_ip": self.src_ip,
+            "return_blocked": self.return_blocked,
             "service_name": self.service_name,
             "service_port": self.service_port,
             "service_protocol": self.service_protocol,
@@ -311,6 +324,10 @@ def describe_steps(steps: list[PathStep] | tuple[PathStep, ...]) -> str:
             ann.append(st.note or "denied")
         elif st.mechanism == "l2" and st.vlan:
             ann.append(f"VLAN {st.vlan}")
+        if st.dnat_from and st.dnat_to:
+            ann.append(f"DNAT {st.dnat_from}→{st.dnat_to}")
+        if st.snat_from and st.snat_to:
+            ann.append(f"SNAT {st.snat_from}→{st.snat_to}")
         if st.monitored:
             ann.append("monitored")
         if st.logged and st.mechanism not in ("deny",):
@@ -342,6 +359,7 @@ class _Blocked:
     trace: tuple[PathStep, ...]
     links: tuple[str, ...]
     dst_ip: str
+    return_blocked: bool = False
 
     @property
     def depth(self) -> int:
@@ -495,6 +513,7 @@ class ReachabilityEngine:
             base.blocked_at = best_blocked.device_id
             base.blocked_reason = best_blocked.reason
             base.blocked_rule = best_blocked.rule_name
+            base.return_blocked = best_blocked.return_blocked
             base.steps = list(best_blocked.trace)
             base.link_ids = list(best_blocked.links)
             self._fill_flags(base)
@@ -505,6 +524,31 @@ class ReachabilityEngine:
     def _dst_ips(self, dst: Device, svc: Service, dst_ip: str | None) -> list[str]:
         if dst_ip:
             return [dst_ip]
+        base = self._base_dst_ips(dst, svc)
+        if not base:
+            return []
+        # A host that is the target of a DNAT rule can also be reached through the
+        # published address (for example a firewall WAN address or public VIP).
+        published: list[str] = []
+        allowed = set(base)
+        for dev in self.project.devices:
+            if dev.kind not in ROUTING_KINDS or not dev.nat_rules:
+                continue
+            for rule in dev.nat_rules:
+                if not rule.enabled or rule.kind != "dnat":
+                    continue
+                net = parse_network(rule.match) if rule.match else None
+                if net is None or net.prefixlen != 32:
+                    continue
+                target = rule.translate_to.strip()
+                if not valid_ipv4(target) or str(ipaddress.IPv4Address(target)) not in allowed:
+                    continue
+                vip = str(net.network_address)
+                if vip not in published:
+                    published.append(vip)
+        return published + [ip for ip in base if ip not in published]
+
+    def _base_dst_ips(self, dst: Device, svc: Service) -> list[str]:
         if svc.bound_to:
             iface = dst.iface(svc.bound_to)
             if iface is not None and iface.enabled and iface.mode == "routed" and iface.network() is not None:
@@ -543,15 +587,125 @@ class ReachabilityEngine:
         self._fill_flags(res)
         return res
 
+    def _dnat_target(self, dev: Device, ingress: str, dst_ip: str) -> str | None:
+        """First enabled DNAT rule of *dev* that matches this ingress packet."""
+        if not dev.nat_rules:
+            return None
+        try:
+            addr = ipaddress.IPv4Address(dst_ip)
+        except ValueError:
+            return None
+        for rule in dev.nat_rules:
+            if not rule.enabled or rule.kind != "dnat":
+                continue
+            if rule.interface and rule.interface != ingress:
+                continue
+            net = parse_network(rule.match) if rule.match else None
+            if net is None or addr not in net:
+                continue
+            target = rule.translate_to.strip()
+            if valid_ipv4(target):
+                return str(ipaddress.IPv4Address(target))
+        return None
+
+    def _snat_target(self, dev: Device, egress: str, src_ip: str) -> str | None:
+        """First enabled SNAT rule of *dev* that matches this egress packet."""
+        if not dev.nat_rules or not src_ip:
+            return None
+        for rule in dev.nat_rules:
+            if not rule.enabled or rule.kind != "snat":
+                continue
+            if rule.interface and rule.interface != egress:
+                continue
+            if rule.match:
+                net = parse_network(rule.match)
+                if net is None:
+                    continue
+                try:
+                    addr = ipaddress.IPv4Address(src_ip)
+                except ValueError:
+                    continue
+                if addr not in net:
+                    continue
+            target = rule.translate_to.strip()
+            if not target:
+                iface = dev.iface(egress)
+                target = iface.ip if iface is not None else ""
+            if valid_ipv4(target):
+                return str(ipaddress.IPv4Address(target))
+        return None
+
+    def _check_return(self, result: PathResult, src: Device, dst: Device, svc: Service) -> _Blocked | None:
+        """Check that reply traffic can follow an allowed forward flow back to its source.
+
+        A stateful firewall permits the reply of an established connection.  A
+        stateless firewall or a router ACL must match the reply direction with an
+        explicit allow rule, otherwise the forward flow is not usable.
+        """
+        reply_ctx = PolicyContext(
+            src_zone=dst.zone,
+            src_ip=result.dst_ip,
+            dst_zone=src.zone,
+            dst_ip=result.src_ip,
+            service_name=svc.name,
+            service_port=svc.port,
+            service_protocol=svc.protocol,
+        )
+        for st in reversed(result.steps):
+            if st.mechanism not in ("firewall", "acl"):
+                continue
+            dev = self.devices.get(st.device_id)
+            if dev is None or not dev.has_policy():
+                continue
+            if dev.kind == "firewall" and dev.stateful:
+                continue  # connection tracking allows the reply
+            decision = evaluate_policy(dev, reply_ctx)
+            if decision.allowed:
+                continue
+            why = f"denied by rule '{decision.rule_name}'" if decision.matched else "denied by default action"
+            deny_step = PathStep(
+                device_id=dev.id,
+                device_name=dev.name,
+                kind=dev.kind,
+                ingress_iface=st.egress_iface,
+                egress_iface=st.ingress_iface,
+                mechanism="deny",
+                rule_id=decision.rule.id if decision.rule else "",
+                rule_name=decision.rule_name,
+                logged=decision.logged,
+                inspected=bool(dev.inspection and dev.kind == "firewall"),
+                note=f"return traffic {why}",
+            )
+            reason = (
+                f"{dev.name}: return traffic {why}. The firewall is stateless and has no reverse "
+                "rule; enable stateful tracking or add a rule for the reply direction."
+            )
+            return _Blocked(
+                dev.id,
+                reason,
+                decision.rule_name,
+                tuple(result.steps) + (deny_step,),
+                tuple(result.link_ids),
+                result.dst_ip,
+                return_blocked=True,
+            )
+        return None
+
     def _search(
         self, src: Device, dst: Device, svc: Service, dst_ip: str
     ) -> tuple[PathResult | None, _Blocked | None]:
-        """Breadth-first search over packet states for one destination IP."""
+        """Breadth-first search over packet states for one destination IP.
+
+        Each state carries the current source address, the current destination
+        address (both can change through NAT) and the address the source used
+        before any translation.
+        """
         src_zone = src.zone
         dst_zone = dst.zone
         best_blocked: _Blocked | None = None
-        queue: deque[tuple[str, str, int | None, str, tuple[PathStep, ...], tuple[str, ...]]] = deque()
-        visited: set[tuple[str, str, int | None, str]] = set()
+        # (device, ingress iface, wire VLAN, src IP, dst IP, original src IP, trace, links)
+        queue: deque[tuple[str, str, int | None, str, str, str, tuple[PathStep, ...], tuple[str, ...]]] = deque()
+        visited: set[tuple[str, str, int | None, str, str]] = set()
 
         # Originate: send the packet out of every connected source interface.
         for e in self._adj.get(src.id, []):
@@ -567,15 +721,15 @@ class ReachabilityEngine:
                     wire = s_iface.vlan
                 else:
                     continue
-                src_ip = ""
+                s_addr = ""
             elif src.kind in ("segment", "access_point"):
                 wire = None
-                src_ip = ""
+                s_addr = ""
             else:
                 if s_iface.mode != "routed" or s_iface.network() is None:
                     continue
                 wire = None
-                src_ip = s_iface.ip
+                s_addr = s_iface.ip
             step = PathStep(
                 device_id=src.id,
                 device_name=src.name,
@@ -586,15 +740,14 @@ class ReachabilityEngine:
                 logged=bool(src.logging and src.kind == "firewall"),
                 inspected=bool(src.inspection and src.kind == "firewall"),
             )
-            state = (e.peer_id, e.peer_iface, wire, src_ip, (step,), (e.link_id,))
-            key = (e.peer_id, e.peer_iface, wire, src_ip)
+            key = (e.peer_id, e.peer_iface, wire, s_addr, dst_ip)
             if key in visited:
                 continue
             visited.add(key)
-            queue.append(state)
+            queue.append((e.peer_id, e.peer_iface, wire, s_addr, dst_ip, s_addr, (step,), (e.link_id,)))
 
         while queue:
-            dev_id, ingress, wire_vlan, src_ip, trace, links = queue.popleft()
+            dev_id, ingress, wire_vlan, src_ip, cur_dst_ip, orig_src_ip, trace, links = queue.popleft()
             dev = self.devices.get(dev_id)
             if dev is None or len(trace) > MAX_HOPS:
                 continue
@@ -605,7 +758,7 @@ class ReachabilityEngine:
             def block(reason: str, rule_name: str = "", extra_step: PathStep | None = None) -> None:
                 nonlocal best_blocked
                 tr = trace + ((extra_step,) if extra_step else ())
-                cand = _Blocked(dev.id, reason, rule_name, tr, links, dst_ip)
+                cand = _Blocked(dev.id, reason, rule_name, tr, links, cur_dst_ip)
                 if best_blocked is None or cand.depth > best_blocked.depth:
                     best_blocked = cand
 
@@ -666,11 +819,12 @@ class ReachabilityEngine:
                         monitored=monitored,
                         note=f"VLAN {vlan}",
                     )
-                    key = (e2.peer_id, e2.peer_iface, wire_out, src_ip)
+                    key = (e2.peer_id, e2.peer_iface, wire_out, src_ip, cur_dst_ip)
                     if key in visited:
                         continue
                     visited.add(key)
-                    queue.append((e2.peer_id, e2.peer_iface, wire_out, src_ip, trace + (step,), links + (e2.link_id,)))
+                    queue.append((e2.peer_id, e2.peer_iface, wire_out, src_ip, cur_dst_ip, orig_src_ip,
+                                  trace + (step,), links + (e2.link_id,)))
                 if not forwarded:
                     block(f"No outgoing port carries VLAN {vlan}.")
                 continue
@@ -695,11 +849,12 @@ class ReachabilityEngine:
                         monitored=monitored,
                         note="unmanaged segment" if dev.kind == "segment" else "wireless segment",
                     )
-                    key = (e2.peer_id, e2.peer_iface, wire_vlan, src_ip)
+                    key = (e2.peer_id, e2.peer_iface, wire_vlan, src_ip, cur_dst_ip)
                     if key in visited:
                         continue
                     visited.add(key)
-                    queue.append((e2.peer_id, e2.peer_iface, wire_vlan, src_ip, trace + (step,), links + (e2.link_id,)))
+                    queue.append((e2.peer_id, e2.peer_iface, wire_vlan, src_ip, cur_dst_ip, orig_src_ip,
+                                  trace + (step,), links + (e2.link_id,)))
                 continue
 
             # ---------------- Layer 3 ----------------
@@ -713,6 +868,14 @@ class ReachabilityEngine:
                 block(f"Interface {ingress} on {dev.name} has no usable IP address.")
                 continue
 
+            # Destination NAT (a published address to an internal host) happens before policy.
+            dnat_from = dnat_to = ""
+            if dev.kind in ROUTING_KINDS:
+                translated = self._dnat_target(dev, ingress, cur_dst_ip)
+                if translated and translated != cur_dst_ip:
+                    dnat_from, dnat_to = cur_dst_ip, translated
+                    cur_dst_ip = translated
+
             is_policy = dev.has_policy()
             decision: PolicyDecision | None = None
             if is_policy:
@@ -720,7 +883,7 @@ class ReachabilityEngine:
                     src_zone=src_zone,
                     src_ip=src_ip,
                     dst_zone=dst_zone,
-                    dst_ip=dst_ip,
+                    dst_ip=cur_dst_ip,
                     service_name=svc.name,
                     service_port=svc.port,
                     service_protocol=svc.protocol,
@@ -752,7 +915,7 @@ class ReachabilityEngine:
             rule_name = decision.rule_name if decision and decision.matched else ""
 
             # Deliver to this device.
-            if dev.id == dst.id and ipaddress.IPv4Address(dst_ip) in in_if.network():
+            if dev.id == dst.id and ipaddress.IPv4Address(cur_dst_ip) in in_if.network():
                 note = ""
                 if decision is not None and not decision.matched:
                     note = "Allowed by default action"
@@ -767,25 +930,37 @@ class ReachabilityEngine:
                     inspected=inspected,
                     logged=logged,
                     note=note,
+                    dnat_from=dnat_from,
+                    dnat_to=dnat_to,
                 )
-                return (
-                    self._result(True, src, dst, svc, dst_ip, trace + (step,), links),
-                    best_blocked,
+                result = self._result(
+                    True, src, dst, svc, cur_dst_ip, trace + (step,), links, src_ip=orig_src_ip
                 )
+                failure = self._check_return(result, src, dst, svc)
+                if failure is not None:
+                    return None, failure
+                return result, best_blocked
 
             if dev.kind not in ROUTING_KINDS:
                 block(f"{dev.name} ({dev.kind_label}) is an endpoint and does not forward traffic.")
                 continue
 
-            route = self._route(dev, dst_ip, ingress)
+            route = self._route(dev, cur_dst_ip, ingress)
             if route is None:
-                block(f"{dev.name} has no route to {dst_ip}.")
+                block(f"{dev.name} has no route to {cur_dst_ip}.")
                 continue
             out_if, route_note = route
             e2 = self._adj_by_iface.get((dev.id, out_if.name))
             if e2 is None:
                 block(f"Egress interface {out_if.name} on {dev.name} is not connected.")
                 continue
+            # Source NAT on egress (after routing).
+            snat_from = snat_to = ""
+            if dev.kind in ROUTING_KINDS:
+                translated = self._snat_target(dev, out_if.name, src_ip)
+                if translated and translated != src_ip:
+                    snat_from, snat_to = src_ip, translated
+                    src_ip = translated
             if dev.kind == "firewall":
                 mech = "firewall"
                 if decision is not None and decision.matched:
@@ -810,11 +985,16 @@ class ReachabilityEngine:
                 inspected=inspected,
                 logged=logged,
                 note=note,
+                dnat_from=dnat_from,
+                dnat_to=dnat_to,
+                snat_from=snat_from,
+                snat_to=snat_to,
             )
-            key = (e2.peer_id, e2.peer_iface, None, src_ip)
+            key = (e2.peer_id, e2.peer_iface, None, src_ip, cur_dst_ip)
             if key in visited:
                 continue
             visited.add(key)
-            queue.append((e2.peer_id, e2.peer_iface, None, src_ip, trace + (step,), links + (e2.link_id,)))
+            queue.append((e2.peer_id, e2.peer_iface, None, src_ip, cur_dst_ip, orig_src_ip,
+                          trace + (step,), links + (e2.link_id,)))
 
         return None, best_blocked

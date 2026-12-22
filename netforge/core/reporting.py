@@ -45,6 +45,20 @@ def _iface_summary(iface) -> str:
     return f"{iface.name}: trunk VLANs {vlans}"
 
 
+def _nat_summary(rule) -> str:
+    state = "" if rule.enabled else " (disabled)"
+    match = rule.match or "any"
+    if rule.kind == "dnat":
+        target = rule.translate_to or "?"
+        text = f"DNAT {rule.name}: {match} → {target}"
+    else:
+        target = rule.translate_to or "egress IP"
+        text = f"SNAT {rule.name}: {match} → {target}"
+    if rule.interface:
+        text += f" via {rule.interface}"
+    return text + state
+
+
 def build_report(project: Project, bundle: AnalysisBundle, scope: str = "combined") -> dict[str, Any]:
     """Assemble a complete report dictionary from the project and its analysis."""
     if scope not in ("combined", "red", "blue"):
@@ -90,9 +104,11 @@ def build_report(project: Project, bundle: AnalysisBundle, scope: str = "combine
                     for s in d.services
                 ],
                 "rules": len(d.rules),
+                "nat_rules": [_nat_summary(nr) for nr in d.nat_rules],
                 "default_action": d.default_action if d.has_policy() else "",
                 "logging": d.logging,
                 "inspection": d.inspection,
+                "stateful": bool(d.stateful) if d.kind == "firewall" else None,
             }
         )
     links = []
@@ -393,6 +409,13 @@ def report_to_html(report: dict[str, Any]) -> str:
         [_esc(z["name"]), str(z["trust"]), str(z["devices"]), _esc(z["description"])]
         for z in report["topology"]["zones"]
     ]
+    def _device_nat_text(d: dict[str, Any]) -> str:
+        parts: list[str] = []
+        if d.get("stateful") is not None:
+            parts.append("stateful" if d["stateful"] else "stateless")
+        parts.extend(d.get("nat_rules", []))
+        return "; ".join(parts) or "—"
+
     dev_rows = []
     for d in report["topology"]["devices"]:
         svcs = ", ".join(
@@ -407,6 +430,7 @@ def report_to_html(report: dict[str, Any]) -> str:
                 _esc(d["criticality"]),
                 _esc("; ".join(d["interfaces"]) or "—"),
                 _esc(svcs),
+                _esc(_device_nat_text(d)),
             ]
         )
     link_rows = [[_esc(ln["a"]), _esc(ln["b"]), _esc(ln["label"] or "—")] for ln in report["topology"]["links"]]
@@ -570,7 +594,7 @@ def report_to_html(report: dict[str, Any]) -> str:
   <h3>Zones</h3>
   {_table([("Zone", False), ("Trust", True), ("Devices", True), ("Description", False)], zone_rows)}
   <h3>Devices</h3>
-  {_table([("Device", False), ("Kind", False), ("Zone", False), ("Criticality", False), ("Interfaces", False), ("Services", False)], dev_rows)}
+  {_table([("Device", False), ("Kind", False), ("Zone", False), ("Criticality", False), ("Interfaces", False), ("Services", False), ("NAT / state", False)], dev_rows)}
   <h3>Links</h3>
   {_table([("Endpoint A", False), ("Endpoint B", False), ("Label", False)], link_rows)}
   <h3>VLANs and Subnets</h3>
@@ -728,6 +752,67 @@ def report_to_preview_html(report: dict[str, Any]) -> str:
         table(["Severity", "Findings", "Share"], rows, right=(1, 2))
     else:
         small("No findings to distribute.")
+
+    # -- topology inventory -----------------------------------------------------
+    topo = report["topology"]
+    zone_names = {str(z["id"]): str(z["name"]) for z in topo["zones"]}
+    section("Topology Inventory")
+    small(
+        f"{len(topo['zones'])} zone(s) · {len(topo['devices'])} device(s) · {len(topo['links'])} link(s) · "
+        f"{len(topo.get('vlans', []))} VLAN record(s) · {len(topo.get('subnets', []))} subnet(s)"
+    )
+    add(f'<p>{label("Zones")}</p>')
+    table(
+        ["Zone", "Trust", "Description"],
+        [[_esc(z["name"]), str(z["trust"]), _esc(z["description"] or "—")] for z in topo["zones"]],
+        right=(1,),
+    )
+    add(f'<p>{label("Devices")}</p>')
+    dev_cells = []
+    for d in topo["devices"]:
+        svcs = ", ".join(f"{s_['label']}/{s_['port']}" for s_ in d["services"]) or "—"
+        nat_parts: list[str] = []
+        if d.get("stateful") is not None:
+            nat_parts.append("stateful" if d["stateful"] else "stateless")
+        nat_parts.extend(d.get("nat_rules", []))
+        dev_cells.append(
+            [
+                _esc(d["name"]),
+                _esc(d["kind_label"]),
+                _esc(d["zone"]),
+                _esc("; ".join(d["interfaces"]) or "—"),
+                _esc(svcs),
+                _esc("; ".join(nat_parts) or "—"),
+            ]
+        )
+    table(["Device", "Kind", "Zone", "Interfaces", "Services", "NAT / state"], dev_cells)
+    add(f'<p>{label("Links")}</p>')
+    table(
+        ["Endpoint A", "Endpoint B", "Label"],
+        [[_esc(ln["a"]), _esc(ln["b"]), _esc(ln["label"] or "—")] for ln in topo["links"]],
+    )
+    if topo.get("vlans"):
+        add(f'<p>{label("VLAN records")}</p>')
+        table(
+            ["VLAN", "Name", "Subnet", "Zone"],
+            [
+                [str(v.get("vid", "")), _esc(v.get("name", "")), _esc(v.get("cidr", "") or "—"),
+                 _esc(zone_names.get(str(v.get("zone", "")), str(v.get("zone", "")) or "—"))]
+                for v in topo["vlans"]
+            ],
+            right=(0,),
+        )
+    if topo.get("subnets"):
+        add(f'<p>{label("Subnets")}</p>')
+        table(
+            ["Subnet", "VLAN", "Name", "Zone"],
+            [
+                [_esc(str(sn.get("cidr", ""))), str(sn.get("vlan", "")), _esc(str(sn.get("name", ""))),
+                 _esc(str(sn.get("zone", "")))]
+                for sn in topo["subnets"]
+            ],
+            right=(1,),
+        )
 
     # -- findings -------------------------------------------------------------
     section(f"Findings ({total})")

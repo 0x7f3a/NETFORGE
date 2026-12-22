@@ -34,6 +34,7 @@ from ..core.models import (
     FirewallRule,
     Interface,
     Link,
+    NatRule,
     Project,
     Service,
     StaticRoute,
@@ -194,6 +195,7 @@ class InspectorPanel(QWidget):
         self._iface_name: str | None = None
         self._svc_id: str | None = None
         self._rule_id: str | None = None
+        self._nat_id: str | None = None
         self._route_index: int | None = None
         self.setMinimumWidth(340)
 
@@ -423,8 +425,12 @@ class InspectorPanel(QWidget):
         self.dev_logging.toggled.connect(self._apply_device_policy)
         self.dev_inspection = QCheckBox("Inspection")
         self.dev_inspection.toggled.connect(self._apply_device_policy)
+        self.dev_stateful = QCheckBox("Stateful")
+        self.dev_stateful.setToolTip("Allow reply traffic for flows that the firewall permitted (connection tracking)")
+        self.dev_stateful.toggled.connect(self._apply_device_policy)
         chk.addWidget(self.dev_logging)
         chk.addWidget(self.dev_inspection)
+        chk.addWidget(self.dev_stateful)
         prow.addLayout(chk, 1)
         pbox.addLayout(prow)
         lay.addWidget(self.dev_policy_box)
@@ -730,6 +736,73 @@ class InspectorPanel(QWidget):
         fg.addWidget(self.rule_error, 9, 0, 1, 2)
         lay.addWidget(self.rules_section)
 
+        # ---- NAT rules ---------------------------------------------------
+        self.nat_section = QWidget()
+        nl = vbox((0, 0, 0, 0), 8)
+        self.nat_section.setLayout(nl)
+        nl.addWidget(self._divider())
+        nl.addWidget(section_label("NAT rules"))
+        nl.addWidget(make_label(
+            "DNAT rewrites the destination address (a published address to an internal host) before the policy lookup. "
+            "SNAT rewrites the source address on egress; leave Translate to empty to use the egress interface address. "
+            "The first matching rule wins.",
+            faint=True, wrap=True, font=theme.ui_font(11),
+        ))
+        self.nat_list = QListWidget()
+        self.nat_list.setFixedHeight(84)
+        self.nat_list.currentRowChanged.connect(self._on_nat_selected)
+        nl.addWidget(self.nat_list)
+        nbtns = hbox((0, 0, 0, 0), 6)
+        for label, kind in (("Add DNAT", "dnat"), ("Add SNAT", "snat")):
+            b = button(label, icon="plus")
+            b.clicked.connect(lambda checked=False, k=kind: self._add_nat(k))
+            nbtns.addWidget(b)
+        b = button("Remove", variant="ghost", icon="trash")
+        b.clicked.connect(self._remove_nat)
+        nbtns.addWidget(b)
+        nbtns.addStretch(1)
+        nl.addLayout(nbtns)
+
+        self.nat_form = _inset_frame()
+        nl.addWidget(self.nat_form)
+        ng = _grid()
+        self.nat_form.setLayout(ng)
+        n0 = hbox((0, 0, 0, 0), 8)
+        self.nat_enabled = QCheckBox("Enabled")
+        self.nat_enabled.toggled.connect(self._apply_nat_fields)
+        self.nat_kind = _make_combo([("DNAT (publish)", "dnat"), ("SNAT (source)", "snat")])
+        self.nat_kind.currentIndexChanged.connect(self._apply_nat_fields)
+        n0.addWidget(self.nat_enabled)
+        n0.addWidget(self.nat_kind)
+        n0.addStretch(1)
+        ng.addWidget(_grid_label("Type"), 0, 0)
+        ng.addLayout(n0, 0, 1)
+        self.nat_name = QLineEdit()
+        self.nat_name.editingFinished.connect(self._apply_nat_fields)
+        ng.addWidget(_grid_label("Name"), 1, 0)
+        ng.addWidget(self.nat_name, 1, 1)
+        self.nat_match = QLineEdit()
+        self.nat_match.setPlaceholderText("DNAT: public IP/CIDR · SNAT: source CIDR (empty = any)")
+        self.nat_match.editingFinished.connect(self._apply_nat_fields)
+        ng.addWidget(_grid_label("Match"), 2, 0)
+        ng.addWidget(self.nat_match, 2, 1)
+        self.nat_target = QLineEdit()
+        self.nat_target.setPlaceholderText("DNAT: internal IP · SNAT: translated IP (empty = egress IP)")
+        self.nat_target.editingFinished.connect(self._apply_nat_fields)
+        ng.addWidget(_grid_label("Translate to"), 3, 0)
+        ng.addWidget(self.nat_target, 3, 1)
+        self.nat_iface = QComboBox()
+        self.nat_iface.currentIndexChanged.connect(self._apply_nat_fields)
+        ng.addWidget(_grid_label("Interface"), 4, 0)
+        ng.addWidget(self.nat_iface, 4, 1)
+        self.nat_desc = QLineEdit()
+        self.nat_desc.editingFinished.connect(self._apply_nat_fields)
+        ng.addWidget(_grid_label("Description"), 5, 0)
+        ng.addWidget(self.nat_desc, 5, 1)
+        self.nat_error = _error_label()
+        ng.addWidget(self.nat_error, 6, 0, 1, 2)
+        lay.addWidget(self.nat_section)
+
         lay.addStretch(1)
         return page
 
@@ -811,12 +884,15 @@ class InspectorPanel(QWidget):
             self.dev_logging.setChecked(dev.logging)
             self.dev_inspection.setVisible(dev.kind == "firewall")
             self.dev_inspection.setChecked(dev.inspection)
+            self.dev_stateful.setVisible(dev.kind == "firewall")
+            self.dev_stateful.setChecked(dev.stateful)
             self.dev_notes.setPlainText(dev.notes)
 
             self.svc_section.setVisible(dev.kind in ("server", "workstation", "router", "firewall"))
             self.route_section.setVisible(dev.kind in ("router", "firewall"))
             self.rules_section.setVisible(dev.kind in ("router", "firewall"))
             self.rules_title.setText("ACL RULES" if dev.kind == "router" else "FIREWALL RULES")
+            self.nat_section.setVisible(dev.kind in ("router", "firewall"))
 
             self._iface_name = dev.interfaces[0].name if dev.interfaces else None
             self._populate_iface_list(self._iface_name)
@@ -826,12 +902,15 @@ class InspectorPanel(QWidget):
             self._populate_route_list()
             self._rule_id = None
             self._populate_rule_list()
+            self._nat_id = None
+            self._populate_nat_list()
         finally:
             self._loading = False
         self._load_iface_form()
         self._load_svc_form()
         self._load_route_form()
         self._load_rule_form()
+        self._load_nat_form()
 
     def _apply_device_name(self) -> None:
         dev = self._device()
@@ -886,6 +965,9 @@ class InspectorPanel(QWidget):
             changed = True
         if dev.inspection != self.dev_inspection.isChecked():
             dev.inspection = self.dev_inspection.isChecked()
+            changed = True
+        if dev.kind == "firewall" and dev.stateful != self.dev_stateful.isChecked():
+            dev.stateful = self.dev_stateful.isChecked()
             changed = True
         if changed:
             self._emit(f"Updated policy options of {dev.name}")
@@ -1652,3 +1734,154 @@ class InspectorPanel(QWidget):
         self._loading = False
         self._load_rule_form()
         self._emit(f"Reordered rules on {dev.name}")
+
+    # ---------------------------------------------------------------- NAT rules
+
+    @staticmethod
+    def _nat_summary(rule: NatRule) -> str:
+        match = rule.match or "any"
+        target = rule.translate_to or ("egress IP" if rule.kind == "snat" else "?")
+        state = "" if rule.enabled else "  (disabled)"
+        iface = f" via {rule.interface}" if rule.interface else ""
+        return f"{rule.kind.upper()}  {rule.name}: {match} → {target}{iface}{state}"
+
+    def _selected_nat(self) -> NatRule | None:
+        dev = self._device()
+        if dev is None or not self._nat_id:
+            return None
+        return next((r for r in dev.nat_rules if r.id == self._nat_id), None)
+
+    def _populate_nat_list(self) -> None:
+        dev = self._device()
+        if dev is None:
+            return
+        self.nat_list.blockSignals(True)
+        self.nat_list.clear()
+        target = -1
+        for idx, rule in enumerate(dev.nat_rules):
+            item = QListWidgetItem(self._nat_summary(rule))
+            item.setData(Qt.ItemDataRole.UserRole, rule.id)
+            self.nat_list.addItem(item)
+            if rule.id == self._nat_id:
+                target = idx
+        if target < 0 and dev.nat_rules:
+            target = 0
+        if target >= 0:
+            self.nat_list.setCurrentRow(target)
+            self._nat_id = str(self.nat_list.item(target).data(Qt.ItemDataRole.UserRole))
+        else:
+            self._nat_id = None
+        self.nat_list.blockSignals(False)
+
+    def _on_nat_selected(self, row: int) -> None:
+        if self._loading:
+            return
+        item = self.nat_list.item(row) if row >= 0 else None
+        self._nat_id = str(item.data(Qt.ItemDataRole.UserRole)) if item is not None else None
+        self._load_nat_form()
+
+    def _load_nat_form(self) -> None:
+        dev = self._device()
+        rule = self._selected_nat()
+        self.nat_form.setVisible(rule is not None and dev is not None)
+        if rule is None or dev is None:
+            return
+        self._loading = True
+        try:
+            self.nat_enabled.setChecked(rule.enabled)
+            self.nat_kind.setCurrentIndex(max(0, self.nat_kind.findData(rule.kind)))
+            self.nat_name.setText(rule.name)
+            self.nat_match.setText(rule.match)
+            self.nat_target.setText(rule.translate_to)
+            self.nat_iface.clear()
+            self.nat_iface.addItem("Any interface", "")
+            for iface in dev.interfaces:
+                desc = iface.cidr() if iface.mode == "routed" else f"{iface.mode} port"
+                self.nat_iface.addItem(f"{iface.name} — {desc}", iface.name)
+            idx = self.nat_iface.findData(rule.interface)
+            self.nat_iface.setCurrentIndex(idx if idx >= 0 else 0)
+            self.nat_desc.setText(rule.description)
+            _set_error(self.nat_error, "")
+        finally:
+            self._loading = False
+
+    def _update_nat_items(self) -> None:
+        dev = self._device()
+        if dev is None:
+            return
+        for r in range(self.nat_list.count()):
+            nid = self.nat_list.item(r).data(Qt.ItemDataRole.UserRole)
+            rule = next((x for x in dev.nat_rules if x.id == str(nid)), None)
+            if rule is not None:
+                self.nat_list.item(r).setText(self._nat_summary(rule))
+
+    def _apply_nat_fields(self, *_args) -> None:
+        dev = self._device()
+        rule = self._selected_nat()
+        if self._loading or dev is None or rule is None:
+            return
+        name = self.nat_name.text().strip()
+        if not name:
+            _set_error(self.nat_error, "NAT rule name must not be empty.")
+            return
+        kind = str(self.nat_kind.currentData() or "dnat")
+        match_text = self.nat_match.text().strip()
+        match = ""
+        if match_text:
+            net = parse_network(match_text)
+            if net is None:
+                _set_error(self.nat_error, f"Invalid match '{match_text}'. Example: 198.51.100.2 or 10.10.0.0/16")
+                return
+            match = str(net)
+        elif kind == "dnat":
+            _set_error(self.nat_error, "DNAT needs a published address in Match.")
+            return
+        target = self.nat_target.text().strip()
+        if target and not valid_ipv4(target):
+            _set_error(self.nat_error, f"Invalid translate address '{target}'. Example: 10.10.10.10")
+            return
+        if kind == "dnat" and not target:
+            _set_error(self.nat_error, "DNAT needs an internal destination IP in Translate to.")
+            return
+        _set_error(self.nat_error, "")
+        rule.name = name
+        rule.kind = kind
+        rule.match = match
+        rule.translate_to = target
+        rule.interface = str(self.nat_iface.currentData() or "")
+        rule.enabled = self.nat_enabled.isChecked()
+        rule.description = self.nat_desc.text().strip()
+        self._update_nat_items()
+        self._emit(f"Updated NAT rule '{rule.name}' on {dev.name}")
+
+    def _add_nat(self, kind: str) -> None:
+        dev = self._device()
+        if dev is None:
+            return
+        prefix = "DNAT" if kind == "dnat" else "SNAT"
+        base = "Publish" if kind == "dnat" else "Hide"
+        names = {r.name for r in dev.nat_rules}
+        n = sum(1 for r in dev.nat_rules if r.kind == kind) + 1
+        while f"{base} {n}" in names:
+            n += 1
+        rule = NatRule(name=f"{base} {n}", kind=kind)
+        dev.nat_rules.append(rule)
+        self._nat_id = rule.id
+        self._loading = True
+        self._populate_nat_list()
+        self._loading = False
+        self._load_nat_form()
+        self._emit(f"Added {prefix} rule '{rule.name}' to {dev.name}")
+
+    def _remove_nat(self) -> None:
+        dev = self._device()
+        rule = self._selected_nat()
+        if dev is None or rule is None:
+            return
+        dev.nat_rules = [r for r in dev.nat_rules if r.id != rule.id]
+        self._nat_id = dev.nat_rules[0].id if dev.nat_rules else None
+        self._loading = True
+        self._populate_nat_list()
+        self._loading = False
+        self._load_nat_form()
+        self._emit(f"Removed NAT rule '{rule.name}' from {dev.name}")

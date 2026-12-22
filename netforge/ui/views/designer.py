@@ -44,11 +44,19 @@ class DesignerView(QWidget):
         sl.addLayout(title_box)
         sl.addSpacing(10)
         hint = make_label(
-            "Click a device in the palette, then click the canvas to place it. Drag to arrange. Use Connect to link two devices.",
+            "Place devices from the palette, drag to arrange, and use Connect to link two devices.",
             muted=True, wrap=True, font=theme.ui_font(11),
         )
         hint.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         sl.addWidget(hint, 1)
+        self.undo_btn = button("Undo", variant="ghost", tooltip="Undo the last change (Ctrl+Z)")
+        self.undo_btn.setEnabled(False)
+        self.undo_btn.clicked.connect(lambda: self.controller.undo())
+        sl.addWidget(self.undo_btn)
+        self.redo_btn = button("Redo", variant="ghost", tooltip="Redo the last undone change (Ctrl+Shift+Z)")
+        self.redo_btn.setEnabled(False)
+        self.redo_btn.clicked.connect(lambda: self.controller.redo())
+        sl.addWidget(self.redo_btn)
         self.zones_btn = button("Zones & VLANs", variant="ghost", icon="layers")
         self.zones_btn.clicked.connect(lambda: self.controller.edit_zones_vlans())
         self.req_btn = button("Requirements", variant="ghost", icon="check")
@@ -242,6 +250,13 @@ class DesignerView(QWidget):
         if self.controller.project is not None:
             self.canvas.set_project(self.controller.project, refit=refit)
             self._update_zoom_label()
+
+    def update_history(self, undo_desc: str = "", redo_desc: str = "") -> None:
+        """Enable or disable the Undo / Redo buttons and show the next action."""
+        self.undo_btn.setEnabled(bool(undo_desc))
+        self.redo_btn.setEnabled(bool(redo_desc))
+        self.undo_btn.setToolTip(f"Undo: {undo_desc} (Ctrl+Z)" if undo_desc else "Nothing to undo (Ctrl+Z)")
+        self.redo_btn.setToolTip(f"Redo: {redo_desc} (Ctrl+Shift+Z)" if redo_desc else "Nothing to redo (Ctrl+Shift+Z)")
 
     def _update_zoom_label(self) -> None:
         pct = int(round(self.canvas.transform().m11() * 100))

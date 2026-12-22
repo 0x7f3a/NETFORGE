@@ -58,7 +58,8 @@ from .simulation import (
 LIMITATIONS: list[str] = [
     "Simulation runs on an abstract network model. It does not send packets or execute attacks against real systems.",
     "Routers and firewalls use connected subnets and static routes. Dynamic routing protocols are not modelled.",
-    "NAT, stateful return-path handling, VPN tunnels and inspection of encrypted payloads are not modelled.",
+    "NAT is modelled as first-match address translation on routers and firewalls: DNAT rewrites the destination before the policy lookup, SNAT rewrites the source on egress. Port translation, NAT pools, VPN tunnels and inspection of encrypted payloads are not modelled.",
+    "A stateful firewall permits reply traffic for an established flow; a stateless firewall or router ACL must allow the reply direction with an explicit rule. Return routing is assumed to follow the forward path in reverse.",
     "A service is assumed to listen on every enabled routed interface of its host unless it is bound to one interface.",
     "Only flows to modelled services are evaluated. Unmodelled assets, services and controls cannot be assessed.",
 ]
@@ -92,6 +93,10 @@ def describe_attack_path(path: AttackPath) -> str:
             ann.append(st.get("note") or "denied")
         elif mech == "l2" and st.get("vlan"):
             ann.append(f"VLAN {st['vlan']}")
+        if st.get("dnat_from") and st.get("dnat_to"):
+            ann.append(f"DNAT {st['dnat_from']}→{st['dnat_to']}")
+        if st.get("snat_from") and st.get("snat_to"):
+            ann.append(f"SNAT {st['snat_from']}→{st['snat_to']}")
         if st.get("monitored"):
             ann.append("monitored")
         if st.get("logged") and mech != "deny":

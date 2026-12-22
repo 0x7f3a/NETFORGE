@@ -4,7 +4,18 @@ from __future__ import annotations
 from typing import Any
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QFrame, QGridLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFrame,
+    QGridLayout,
+    QInputDialog,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
 
 from ...core.analysis import AnalysisBundle, WhatIfDiff, compare_bundles
 from ...core.findings import SEVERITY_ORDER
@@ -77,6 +88,29 @@ class AnalysisView(QWidget):
         self.last_label = make_label("", font=theme.ui_font(10, "regular", mono=True), muted=True)
         row.addWidget(self.last_label)
         lay.addLayout(row)
+
+        # -- saved baselines row -----------------------------------------------
+        brow = hbox((0, 0, 0, 0), 8)
+        brow.addWidget(section_label("Saved baselines"))
+        self.saved_combo = QComboBox()
+        self.saved_combo.setMinimumWidth(250)
+        self.saved_combo.setMaximumWidth(400)
+        self.saved_combo.currentIndexChanged.connect(self._update_saved_buttons)
+        brow.addWidget(self.saved_combo)
+        self.use_saved_btn = button("Use as baseline", variant="ghost", icon="target",
+                                    tooltip="Load the selected saved baseline for the what-if comparison")
+        self.use_saved_btn.clicked.connect(self._use_saved)
+        brow.addWidget(self.use_saved_btn)
+        self.delete_saved_btn = button("Delete", variant="ghost", icon="trash",
+                                       tooltip="Delete the selected saved baseline")
+        self.delete_saved_btn.clicked.connect(self._delete_saved)
+        brow.addWidget(self.delete_saved_btn)
+        self.save_baseline_btn = button("Save baseline …", variant="ghost", icon="save",
+                                        tooltip="Store the captured baseline under a name in the local database")
+        self.save_baseline_btn.clicked.connect(self._save_baseline)
+        brow.addWidget(self.save_baseline_btn)
+        brow.addStretch(1)
+        lay.addLayout(brow)
 
         # -- posture + metrics ---------------------------------------------------
         mid = hbox((0, 0, 0, 0), 14)
@@ -158,6 +192,76 @@ class AnalysisView(QWidget):
         self.controller.set_mode(mode)
         self.refresh()
 
+    # -- saved baselines ---------------------------------------------------------
+
+    def _update_saved_buttons(self, *_args) -> None:
+        has = bool(self.saved_combo.currentData())
+        self.use_saved_btn.setEnabled(has)
+        self.delete_saved_btn.setEnabled(has)
+
+    def _refresh_saved(self) -> None:
+        c = self.controller
+        entries = []
+        if c.store is not None and c.project_id:
+            try:
+                entries = c.store.list_baselines(c.project_id)
+            except Exception:  # noqa: BLE001 - storage problems must not break the view
+                entries = []
+        self.saved_combo.blockSignals(True)
+        self.saved_combo.clear()
+        if c.store is None:
+            self.saved_combo.addItem("Local database unavailable", "")
+        elif not c.project_id:
+            self.saved_combo.addItem("Save the project to store baselines", "")
+        elif not entries:
+            self.saved_combo.addItem("No saved baselines yet", "")
+        else:
+            for b in entries:
+                self.saved_combo.addItem(f"{b.name}  ·  {b.created_at.replace('T', ' ')[5:16]}", b.id)
+                if b.id == c.baseline_id:
+                    self.saved_combo.setCurrentIndex(self.saved_combo.count() - 1)
+        self.saved_combo.blockSignals(False)
+        self._update_saved_buttons()
+        self.save_baseline_btn.setEnabled(c.baseline is not None and c.baseline_snapshot is not None)
+
+    def _use_saved(self) -> None:
+        bid = self.saved_combo.currentData()
+        if bid:
+            self.controller.load_saved_baseline(str(bid))
+
+    def _save_baseline(self) -> None:
+        c = self.controller
+        if c.baseline is None:
+            QMessageBox.information(self, "Save baseline", "Capture a baseline with 'Set baseline' first.")
+            return
+        names: list[str] = []
+        if c.store is not None and c.project_id:
+            try:
+                names = [b.name for b in c.store.list_baselines(c.project_id)]
+            except Exception:  # noqa: BLE001
+                names = []
+        n = 1
+        while f"Baseline {n}" in names:
+            n += 1
+        name, ok = QInputDialog.getText(self, "Save baseline", "Baseline name:", text=f"Baseline {n}")
+        if ok and name.strip():
+            c.save_baseline(name.strip())
+
+    def _delete_saved(self) -> None:
+        bid = self.saved_combo.currentData()
+        if not bid:
+            return
+        label = self.saved_combo.currentText().split("  ·  ")[0]
+        ans = QMessageBox.question(
+            self,
+            "Delete saved baseline",
+            f"Delete the saved baseline '{label}'?\nThis cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self.controller.delete_saved_baseline(str(bid))
+
     # -- refresh -------------------------------------------------------------
 
     def refresh(self) -> None:
@@ -169,6 +273,7 @@ class AnalysisView(QWidget):
         self.posture_desc.setText(_MODE_TEXT[mode])
         self.baseline_btn.setVisible(c.baseline is None)
         self.clear_baseline_btn.setVisible(c.baseline is not None)
+        self._refresh_saved()
         bundle: AnalysisBundle | None = c.analysis
 
         if bundle is None:
@@ -233,12 +338,14 @@ class AnalysisView(QWidget):
         if baseline is None:
             self.whatif_meta.setText("")
             self.whatif_box.addWidget(make_label(
-                "No baseline captured yet. Click 'Set baseline' to store the current posture. Then change firewall rules, "
-                "segmentation or device configuration, run the analysis again, and the differences appear here: resolved and "
-                "introduced findings, paths that opened or closed, and legitimate flows that broke.",
+                "No baseline captured yet. Click 'Set baseline' to store the current posture, or load a saved baseline "
+                "and click 'Use as baseline'. Then change firewall rules, segmentation or device configuration, run the "
+                "analysis again, and the differences appear here: resolved and introduced findings, paths that opened or "
+                "closed, and legitimate flows that broke.",
                 muted=True, wrap=True, font=theme.ui_font(12)))
             return
-        self.whatif_meta.setText(f"baseline {baseline.generated_at.replace('T', ' ')}")
+        base_name = c.baseline_name or "captured"
+        self.whatif_meta.setText(f'baseline "{base_name}" · {baseline.generated_at.replace("T", " ")}')
         if bundle is None:
             self.whatif_box.addWidget(make_label("Run the analysis to compare the current topology with the baseline.",
                                                  muted=True, wrap=True, font=theme.ui_font(12)))

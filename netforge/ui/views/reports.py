@@ -1,4 +1,4 @@
-"""Reports view: generate, preview and export HTML / JSON reports."""
+"""Reports view: generate, preview and export HTML / JSON / PDF reports."""
 from __future__ import annotations
 
 import re
@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QComboBox, QFileDialog, QFrame, QMessageBox, QText
 
 from ...core.reporting import report_to_preview_html, write_report
 from .. import theme
+from ..pdf import write_pdf_report
 from ..widgets import PageHeader, button, hbox, make_label, section_label, vbox
 
 
@@ -23,7 +24,7 @@ PLACEHOLDER_HTML = (
     "<div style='letter-spacing:3px; font-size:10px; color:#8F7534;'>NETFORGE REPORT</div>"
     "<h2 style='color:#1B1B1D;'>No report generated yet</h2>"
     "<p>Pick a perspective scope and choose <b>Generate report</b>. NETFORGE runs a fresh analysis on the "
-    "current topology and builds the report. Use <b>Save HTML</b> or <b>Save JSON</b> to export a copy.</p></div>"
+    "current topology and builds the report. Use <b>Save HTML</b>, <b>Save JSON</b> or <b>Save PDF</b> to export a copy.</p></div>"
 )
 
 
@@ -42,7 +43,7 @@ class ReportsView(QWidget):
         lay.addWidget(PageHeader(
             "NETFORGE / REPORTS", "Reports",
             "Generate a security posture report with topology inventory, findings, severity distribution, simulation "
-            "results and remediation recommendations. Export as HTML or JSON.",
+            "results and remediation recommendations. Export as HTML, JSON or PDF.",
         ))
 
         body = hbox((0, 0, 0, 0), 14)
@@ -89,6 +90,9 @@ class ReportsView(QWidget):
         self.save_json_btn = button("Save JSON …", icon="export")
         self.save_json_btn.clicked.connect(lambda: self._save("json"))
         ol.addWidget(self.save_json_btn)
+        self.save_pdf_btn = button("Save PDF …", icon="export")
+        self.save_pdf_btn.clicked.connect(lambda: self._save("pdf"))
+        ol.addWidget(self.save_pdf_btn)
         body.addWidget(opts)
 
         # -- preview ------------------------------------------------------------
@@ -123,15 +127,15 @@ class ReportsView(QWidget):
         name = _slug(report["project"]["name"])
         stamp = datetime.now().strftime("%Y%m%d-%H%M")
         default = str(Path.home() / f"NETFORGE_{name}_{stamp}.{fmt}")
-        flt = "HTML report (*.html)" if fmt == "html" else "JSON report (*.json)"
+        flt = {"html": "HTML report (*.html)", "json": "JSON report (*.json)", "pdf": "PDF report (*.pdf)"}[fmt]
         path, _ = QFileDialog.getSaveFileName(self, f"Save {fmt.upper()} report", default, flt)
         if not path:
             return
         if not path.lower().endswith("." + fmt):
             path += "." + fmt
         try:
-            target = write_report(report, path)
-        except (OSError, ValueError) as exc:
+            target = write_pdf_report(report, path) if fmt == "pdf" else write_report(report, path)
+        except (OSError, ValueError, RuntimeError) as exc:
             QMessageBox.warning(self, "Could not save report", str(exc))
             self.status_label.setText(f"Save failed: {exc}")
             return
@@ -156,6 +160,7 @@ class ReportsView(QWidget):
         has_report = c.report is not None
         self.save_html_btn.setEnabled(has_report)
         self.save_json_btn.setEnabled(has_report)
+        self.save_pdf_btn.setEnabled(has_report)
         if c.analysis is None or c.analysis_stale:
             self.stale_label.setText(
                 "The analysis is missing or older than the current topology. Generate a report to run a fresh analysis."
